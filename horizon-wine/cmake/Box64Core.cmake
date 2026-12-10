@@ -22,7 +22,7 @@ function(wine_nx_add_box64_core target)
     set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../vendor/box64")
     execute_process(COMMAND git -C "${root}" rev-parse HEAD
         OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE result)
-    if(NOT result EQUAL 0 OR NOT revision STREQUAL "2f130fab1d6e1a4ee8a71dc60cfdfcc839ad192a")
+    if(NOT result EQUAL 0 OR NOT revision STREQUAL "fb3842afef3ea9c7ddf575cd371dde7c21bda798")
         message(FATAL_ERROR "Run horizon-wine/tools/bootstrap-box64-core.sh first")
     endif()
     execute_process(COMMAND git -C "${root}" status --porcelain
@@ -128,8 +128,8 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM dynarec_sources "${root}/src/dynarec/dynablock.c")
     file(READ "${root}/src/dynarec/dynablock.c" dynablock_source)
     wine_nx_box64_patch(dynablock_source
-        "        //if (db->always_test) SchedYield(); // just calm down...\n        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
-        "        //if (db->always_test) SchedYield(); // just calm down...\n        extern unsigned int wine_nx_box64_block_tests;\n        __atomic_add_fetch(&wine_nx_box64_block_tests, 1, __ATOMIC_RELAXED);\n        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
+        "        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
+        "        extern unsigned int wine_nx_box64_block_tests;\n        __atomic_add_fetch(&wine_nx_box64_block_tests, 1, __ATOMIC_RELAXED);\n        uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);"
         "count block validations")
     # CALLRET marks a block's return sites ARCH_UDF when the block may have
     # changed and ARCH_NOP once it is checked, in place: through the writable
@@ -177,7 +177,7 @@ function(wine_nx_add_box64_core target)
         "void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)\n{\n    int is32bits = (R_CS == 0x23);"
         "void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)\n{\n    extern int wine_nx_box64_link_stop_at(x64emu_t*, uintptr_t);\n    if(wine_nx_box64_link_stop_at(emu, addr)) return native_epilog;\n    int is32bits = (R_CS == 0x23);"
         "end AMD64 runs before linking native targets")
-    wine_nx_box64_patch(dispatch_source "                } else\n                    native_prolog(emu, jblock);"
+    wine_nx_box64_patch(dispatch_source "                } else {\n                    native_prolog(emu, jblock);\n                }"
         "                } else {\n                    extern unsigned long long wine_nx_box64_native_entries;\n                    __atomic_add_fetch(&wine_nx_box64_native_entries, 1, __ATOMIC_RELAXED);\n                    native_prolog(emu, jblock);\n                }" "count native dispatch entries")
     set(dispatch_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec.c")
     file(WRITE "${dispatch_generated}" "${dispatch_source}")
@@ -189,7 +189,7 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM arm64_sources "${root}/src/dynarec/arm64/dynarec_arm64_arch.c")
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_arch.c" arch_source)
     wine_nx_box64_patch(arch_source
-        "void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)"
+        "void adjust_arch(dynablock_t* db, x64emu_t* emu, arm_signal_context_t* p, uintptr_t x64pc)"
         "void wine_nx_box64_adjust_arch(dynablock_t* db, x64emu_t* emu, uint32_t pstate, const __uint128_t* vregs, uintptr_t x64pc)"
         "recover register caches from a native exception context")
     wine_nx_box64_patch(arch_source [=[    struct fpsimd_context *fpsimd = NULL;
@@ -204,6 +204,7 @@ function(wine_nx_add_box64_core target)
         }
     }
 ]=] "" "use the supplied SIMD registers")
+    string(REPLACE "PSTATE(p)" "pstate" arch_source "${arch_source}")
     string(REPLACE "p->uc_mcontext.pstate" "pstate" arch_source "${arch_source}")
     string(REPLACE "fpsimd->vregs" "vregs" arch_source "${arch_source}")
     string(REPLACE "fpsimd" "vregs" arch_source "${arch_source}")
@@ -240,8 +241,8 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM pass_sources "${root}/src/dynarec/arm64/dynarec_arm64_helper.c")
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_helper.c" helper_source)
     wine_nx_box64_patch(helper_source
-        "    #ifdef _WIN32\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
-        "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
+        "    #ifdef _WIN32\n    LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
+        "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "restore host TLS for helper calls")
     set(helper_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_helper.c")
     file(WRITE "${helper_generated}" "${helper_source}")
@@ -254,11 +255,11 @@ function(wine_nx_add_box64_core target)
     list(REMOVE_ITEM pass_sources "${root}/src/dynarec/arm64/dynarec_arm64_00.c")
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_00.c" opcodes_source)
     set(callret_depth_guard
-        "                        ADDx_U12(x3, xSP, 0);\n                        SUBx_REG(x3, xSavedSP, x3);\n                        LSRx(x3, x3, 16);\n                        CBZx(x3, 2*4);\n                        SUBx_U12(xSP, xSavedSP, 16);\n")
-    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, x2, xSP, -16);"
-        "${callret_depth_guard}                        STPx_S7_preindex(x4, x2, xSP, -16);" "bound CALL return pairs")
-    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, xRIP, xSP, -16);"
-        "${callret_depth_guard}                        STPx_S7_preindex(x4, xRIP, xSP, -16);" "bound CALL Ed return pairs")
+        "                        ADDx_U12(x3, xCallRetSP, 0);\n                        SUBx_REG(x3, xSavedSP, x3);\n                        LSRx(x3, x3, 16);\n                        CBZx(x3, 2*4);\n                        SUBx_U12(xCallRetSP, xSavedSP, 16);\n")
+    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, x2, xCallRetSP, -16);"
+        "${callret_depth_guard}                        STPx_S7_preindex(x4, x2, xCallRetSP, -16);" "bound CALL return pairs")
+    wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, xRIP, xCallRetSP, -16);"
+        "${callret_depth_guard}                        STPx_S7_preindex(x4, xRIP, xCallRetSP, -16);" "bound CALL Ed return pairs")
     set(opcodes_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_00.c")
     file(WRITE "${opcodes_generated}" "${opcodes_source}")
     list(APPEND pass_sources "${opcodes_generated}")
