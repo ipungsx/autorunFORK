@@ -1,0 +1,79 @@
+name: Build and Upload Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to upload assets to"
+        required: true
+        default: "v2640-desktop-1"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-switch-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bison flex
+
+      - name: Pre-fetch boot payload sources
+        run: |
+          set -eu
+          work="$PWD/horizon-wine/toolchains/boot-payloads"
+          mkdir -p "$work"
+          git init "$work/libnx-20cbcfd"
+          git -C "$work/libnx-20cbcfd" fetch --depth 1 https://github.com/switchbrew/libnx.git 20cbcfd90567f7bf84df7725f27e345e2164fa6b
+          git -C "$work/libnx-20cbcfd" checkout --detach FETCH_HEAD
+          git clone --depth 1 --branch 1.12.1 https://github.com/Atmosphere-NX/Atmosphere.git "$work/atmosphere-1.12.1"
+          git clone --depth 1 --branch 2.6.0-rel https://github.com/Horizon-OC/Horizon-OC.git "$work/hoc-2.6.0"
+          curl -fL --retry 3 -o "$work/atmosphere-1.12.1.zip" \
+            'https://github.com/Atmosphere-NX/Atmosphere/releases/download/1.12.1/atmosphere-1.12.1-master-6b0c077b4%2Bhbl-2.4.5%2Bhbmenu-3.6.1.zip'
+          curl -fL --retry 3 -o "$work/hoc-2.6.0.zip" \
+            'https://github.com/Horizon-OC/Horizon-OC/releases/download/2.6.0-rel/dist.zip'
+
+      - name: Build boot payloads inside switch-dev
+        run: |
+          set -eu
+          image="$(cat horizon-wine/switch-dev.txt)"
+          docker pull -q "$image"
+          docker run --rm -v "$PWD:/work" -w /work \
+            -e WINE_NX_JOBS="$(nproc)" \
+            -e DEVKITPRO=/opt/devkitpro-release \
+            "$image" sh -ec 'git config --global --add safe.directory "*" && sh horizon-wine/build-boot-bundle.sh'
+
+      - name: Build Autorun Switch package
+        run: |
+          set -eu
+          sh build.sh --jobs "$(nproc)"
+          ls -lh horizon-wine/build-autorun/
+          sha256sum horizon-wine/build-autorun/autorun-*.zip
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Autorun Fork $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber \
+            horizon-wine/build-autorun/autorun-*.zip \
+            horizon-wine/tools/patch_echopatch.py
