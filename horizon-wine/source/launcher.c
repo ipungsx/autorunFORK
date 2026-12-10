@@ -51,6 +51,7 @@
 #include "launcher_graphics.h"
 #include "launcher_dxvk.h"
 #include "launcher_game_settings.h"
+#include "launcher_desktop.h"
 #include "autorun_install.h"
 #include "steamgriddb.h"
 #include "dxvk_releases.h"
@@ -76,7 +77,7 @@
 #define FOOTER_SPACE   38
 
 /* Home and Library's header, laid out after GameHub's at 1280x720. */
-enum shell_tab { SHELL_HOME, SHELL_LIBRARY, SHELL_SETTINGS, SHELL_TABS };
+enum shell_tab { SHELL_HOME, SHELL_LIBRARY, SHELL_DESKTOP, SHELL_SETTINGS, SHELL_TABS };
 #define SHELL_Y        UI_HEADER_CENTRE
 #define SHELL_ICON     30
 #define SHELL_MARGIN   UI_HEADER_MARGIN   /* which Home's content keeps too */
@@ -103,7 +104,7 @@ enum shell_tab { SHELL_HOME, SHELL_LIBRARY, SHELL_SETTINGS, SHELL_TABS };
 enum zone { ZONE_HEADER, ZONE_CONTENT };
 
 /* The icons drawn from assets/ (launcher_icons.h), made once at the size they are shown. */
-enum symbol { SYMBOL_HOME, SYMBOL_LIBRARY, SYMBOL_ADD, SYMBOL_SETTINGS, SYMBOL_COUNT };
+enum symbol { SYMBOL_HOME, SYMBOL_LIBRARY, SYMBOL_DESKTOP, SYMBOL_ADD, SYMBOL_SETTINGS, SYMBOL_COUNT };
 
 enum icon_state { ICON_UNKNOWN, ICON_QUEUED, ICON_READY, ICON_MISSING };
 enum art_kind { ART_PORTRAIT, ART_SQUARE, ART_HERO };
@@ -215,7 +216,7 @@ struct launcher
     int status, clock_hour, clock_minute, battery, charging;
 
     struct launcher_kv look;
-    int show_hidden, hide_missing;
+    int show_hidden, hide_missing, start_desktop;
     char browse_dir[512];
 
     SDL_Thread *thread;
@@ -1291,7 +1292,7 @@ static void draw_battery( struct ui *ui, int x, int cy, int percent, int chargin
     ui_fill( ui, x + 3, y + 3, level, h - 6, charging ? (SDL_Color){ 124, 222, 146, 255 } : line );
 }
 
-static const char *const shell_labels[SHELL_TABS] = { "Home", "Library" };
+static const char *const shell_labels[SHELL_TABS] = { "Home", "Library", "Desktop" };
 
 /* How wide a header item is: its icon, and as much of the name as is out. */
 static int shell_width( struct launcher *l, int tab )
@@ -1324,7 +1325,7 @@ static int draw_status( struct launcher *l, int right, int cy )
         ui_text( ui, ui->small, right, cy - TTF_FontHeight( ui->small ) / 2, text, ui->value );
         right -= 8 + 29;
         draw_battery( ui, right, cy, l->battery, l->charging );
-        right -= 24;
+        right -= 22;
     }
     if (l->status & LAUNCHER_STATUS_CLOCK)
     {
@@ -1351,6 +1352,7 @@ static void draw_shell( struct launcher *l, int home )
     {
         [SHELL_HOME] = { SYMBOL_HOME, "Home" },
         [SHELL_LIBRARY] = { SYMBOL_LIBRARY, "Library" },
+        [SHELL_DESKTOP] = { SYMBOL_DESKTOP, "Desktop" },
     };
     struct ui *ui = &l->ui;
     int x = SHELL_MARGIN, right = ui->width - SHELL_MARGIN, i, width;
@@ -1378,7 +1380,7 @@ static void draw_shell( struct launcher *l, int home )
     {
         int target_x = 0, target_w = 0, at = SHELL_MARGIN;
 
-        for (i = SHELL_HOME; i <= SHELL_LIBRARY; i++)
+        for (i = SHELL_HOME; i <= SHELL_DESKTOP; i++)
         {
             int item_w = shell_width( l, i );
 
@@ -1412,7 +1414,7 @@ static void draw_shell( struct launcher *l, int home )
                                 (SDL_Color){ 244, 247, 250, 255 } );
         }
     }
-    for (i = SHELL_HOME; i <= SHELL_LIBRARY; i++)
+    for (i = SHELL_HOME; i <= SHELL_DESKTOP; i++)
     {
         int focused = l->zone == ZONE_HEADER && l->header_focus == i;
         float lit = focused ? 1.0f : l->label_open[i];
@@ -3081,7 +3083,7 @@ static int program_menu( struct launcher *l, struct program *p, char *target, si
 
 enum settings_row
 {
-    SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS,
+    SET_HIDDEN, SET_HIDE_MISSING, SET_START_DESKTOP, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
     SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
@@ -3102,6 +3104,7 @@ static void save_look( struct launcher *l )
     launcher_kv_set( &l->look, "rows", NULL );
     launcher_kv_set( &l->look, "show-hidden", l->show_hidden ? "1" : "0" );
     launcher_kv_set( &l->look, "hide-missing", l->hide_missing ? "1" : NULL );
+    launcher_kv_set( &l->look, "start-desktop", l->start_desktop ? "1" : NULL );
 #ifdef WINE_NX_SWAP_POC
     launcher_kv_set( &l->look, "swap-poc-mb", NULL );
     launcher_kv_set( &l->look, "swap-in-game", NULL );
@@ -3282,6 +3285,7 @@ static void settings_menu( struct launcher *l )
         {
             [SET_HIDDEN] = SET_SECTION_LIBRARY,
             [SET_HIDE_MISSING] = SET_SECTION_LIBRARY,
+            [SET_START_DESKTOP] = SET_SECTION_LIBRARY,
             [SET_DXVK_ON_ADD] = SET_SECTION_LIBRARY,
             [SET_VERBOSE] = SET_SECTION_DEFAULTS, [SET_PROFILE] = SET_SECTION_DEFAULTS,
             [SET_WINDOWS] = SET_SECTION_DEFAULTS,
@@ -3315,6 +3319,11 @@ static void settings_menu( struct launcher *l )
         rows[SET_HIDE_MISSING].help = "Hide unavailable games. USB games return when the drive reconnects.";
         rows[SET_HIDE_MISSING].kind = UI_ROW_SWITCH;
         rows[SET_HIDE_MISSING].on = l->hide_missing;
+        snprintf( rows[SET_START_DESKTOP].label, sizeof(rows[0].label), "Start in Windows Desktop" );
+        snprintf( rows[SET_START_DESKTOP].value, sizeof(rows[0].value), "%s", on_off[l->start_desktop] );
+        rows[SET_START_DESKTOP].help = "Open the Winlator-style Windows Desktop view directly when Autorun starts.";
+        rows[SET_START_DESKTOP].kind = UI_ROW_SWITCH;
+        rows[SET_START_DESKTOP].on = l->start_desktop;
         snprintf( rows[SET_DXVK_ON_ADD].label, sizeof(rows[0].label), "Give a new game DXVK" );
         snprintf( rows[SET_DXVK_ON_ADD].value, sizeof(rows[0].value), "%s", on_off[!!l->options->dxvk_on_add] );
         rows[SET_DXVK_ON_ADD].kind = UI_ROW_SWITCH;
@@ -3422,6 +3431,7 @@ static void settings_menu( struct launcher *l )
         {
         case SET_HIDDEN: l->show_hidden = !l->show_hidden; break;
         case SET_HIDE_MISSING: l->hide_missing = !l->hide_missing; break;
+        case SET_START_DESKTOP: l->start_desktop = !l->start_desktop; break;
         /* The runtime keeps these: it owns the settings file and writes every
          * one of them at once when the launcher closes. */
         case SET_VERBOSE: l->options->verbose = !l->options->verbose; break;
@@ -3982,12 +3992,152 @@ static void show_library( struct launcher *l, int *home, struct ui *ui )
     l->header_focus = SHELL_LIBRARY;
 }
 
+static int desktop_game_count( void *opaque )
+{
+    struct launcher *l = opaque;
+    return l->visible_count;
+}
+
+static void desktop_game_info( void *opaque, int index, struct launcher_desktop_game *out )
+{
+    struct launcher *l = opaque;
+    struct program *p;
+
+    if (index < 0 || index >= l->visible_count) return;
+    p = &l->programs[l->visible[index]];
+    snprintf( out->title, sizeof(out->title), "%s", p->title );
+    snprintf( out->path, sizeof(out->path), "%s", p->path );
+    snprintf( out->dos, sizeof(out->dos), "%s", p->dos );
+    out->machine = p->machine;
+    out->icon = p->square_icon ? p->square_icon : p->icon;
+    out->icon_w = p->square_icon ? p->square_width : p->icon_width;
+    out->icon_h = p->square_icon ? p->square_height : p->icon_height;
+}
+
+static void desktop_pump_icons( void *opaque )
+{
+    pump_icons( opaque );
+}
+
+static int desktop_launch_game( void *opaque, int index, char *target, size_t size )
+{
+    struct launcher *l = opaque;
+
+    if (index < 0 || index >= l->visible_count) return 0;
+    return start_program( l, &l->programs[l->visible[index]], target, size );
+}
+
+static int desktop_launch_path( void *opaque, const char *path, char *target, size_t size )
+{
+    struct launcher *l = opaque;
+    struct program program;
+    int index;
+
+    if ((index = find_program( l, path )) >= 0)
+        return start_program( l, &l->programs[index], target, size );
+    if (!describe_program( l, &program, path ))
+    {
+        ui_message( &l->ui, "Run program", "Autorun cannot run this executable." );
+        return 0;
+    }
+    return start_program( l, &program, target, size );
+}
+
+static int desktop_add_path( void *opaque, const char *path )
+{
+    struct launcher *l = opaque;
+    struct program program;
+    int index;
+
+    if ((index = find_program( l, path )) >= 0)
+    {
+        ui_message( &l->ui, "Add to Library", "This program is already in your library." );
+        return 0;
+    }
+    if (!describe_program( l, &program, path ))
+    {
+        ui_message( &l->ui, "Add to Library", "Autorun cannot run this executable." );
+        return 0;
+    }
+    if (l->program_count >= LAUNCHER_MAX_ENTRIES)
+    {
+        ui_message( &l->ui, "Add to Library", "The library is full." );
+        return 0;
+    }
+    index = l->program_count;
+    l->programs[index] = program;
+    l->programs[index].added = 1;
+    l->programs[index].catalog_id = l->catalog.next_id;
+    l->programs[index].added_order = l->catalog.next_order;
+    l->program_count++;
+    if (!save_library( l ))
+    {
+        l->program_count--;
+        return 0;
+    }
+    l->catalog.next_id++;
+    l->catalog.next_order++;
+    rebuild_lists( l, index );
+    return 1;
+}
+
+static int desktop_game_options( void *opaque, int index, char *target, size_t size )
+{
+    struct launcher *l = opaque;
+    int keep;
+
+    if (index < 0 || index >= l->visible_count) return 0;
+    keep = l->visible[index];
+    if (program_menu( l, &l->programs[keep], target, size )) return 1;
+    rebuild_lists( l, keep );
+    return 0;
+}
+
+static void desktop_open_settings( void *opaque )
+{
+    struct launcher *l = opaque;
+
+    settings_menu( l );
+    rebuild_lists( l, -1 );
+}
+
+static enum launcher_desktop_result run_desktop( struct launcher *l, char *target, size_t size )
+{
+    struct launcher_desktop_ctx ctx =
+    {
+        .ui = &l->ui,
+        .opaque = l,
+        .runtime_dir = l->options->runtime_dir,
+        .drive_c = LAUNCHER_DRIVE_C,
+        .build = l->options->build,
+        .machine_of = l->options->machine_of,
+        .list_usb = l->options->list_usb,
+        .game_count = desktop_game_count,
+        .game_info = desktop_game_info,
+        .pump_icons = desktop_pump_icons,
+        .launch_game = desktop_launch_game,
+        .launch_path = desktop_launch_path,
+        .add_path = desktop_add_path,
+        .game_options = desktop_game_options,
+        .open_settings = desktop_open_settings,
+    };
+
+    return launcher_desktop_run( &ctx, target, size );
+}
+
 static int run_library( struct launcher *l, char *target, size_t size )
 {
     struct ui *ui = &l->ui;
     struct ui_input input;
     /* Home lists what has been played, so until something has it opens the library. */
     int home = l->history_count > 0;
+
+    if (l->start_desktop)
+    {
+        enum launcher_desktop_result dres = run_desktop( l, target, size );
+        if (dres == LAUNCHER_DESKTOP_LAUNCH) return 1;
+        if (dres == LAUNCHER_DESKTOP_EXIT) return 0;
+    }
 
     l->zone = ZONE_CONTENT;
     l->header_focus = home ? SHELL_HOME : SHELL_LIBRARY;
@@ -4078,6 +4228,19 @@ static int run_library( struct launcher *l, char *target, size_t size )
                     home = to_home;
                     /* The view changes under it; what the D-pad is on does not,
                      * so the next press still moves along the header. */
+                    input.button = UI_NONE;
+                    break;
+                }
+                case SHELL_DESKTOP:
+                {
+                    enum launcher_desktop_result dres = run_desktop( l, target, size );
+
+                    if (dres == LAUNCHER_DESKTOP_LAUNCH) return 1;
+                    if (dres == LAUNCHER_DESKTOP_EXIT) return 0;
+                    rebuild_lists( l, keep );
+                    l->zone = ZONE_CONTENT;
+                    l->header_focus = home ? SHELL_HOME : SHELL_LIBRARY;
+                    ui_start_screen( ui );
                     input.button = UI_NONE;
                     break;
                 }
@@ -4201,8 +4364,8 @@ static int run_library( struct launcher *l, char *target, size_t size )
                 break;
             case UI_PLUS:
             {
-                static const char *const items[] = { "Add game", "Run a program once", "Exit Autorun" };
-                int chosen = ui_menu( ui, "Autorun", items, 3, 0 );
+                static const char *const items[] = { "Add game", "Run a program once", "Windows Desktop", "Exit Autorun" };
+                int chosen = ui_menu( ui, "Autorun", items, 4, 0 );
 
                 ui_start_screen( ui );
                 if (chosen == 1)
@@ -4211,6 +4374,15 @@ static int run_library( struct launcher *l, char *target, size_t size )
                     ui_start_screen( ui );
                 }
                 else if (chosen == 2)
+                {
+                    enum launcher_desktop_result dres = run_desktop( l, target, size );
+
+                    if (dres == LAUNCHER_DESKTOP_LAUNCH) return 1;
+                    if (dres == LAUNCHER_DESKTOP_EXIT) return 0;
+                    rebuild_lists( l, keep );
+                    ui_start_screen( ui );
+                }
+                else if (chosen == 3)
                 {
                     if (ui_confirm( ui, "Exit Autorun", "Close Autorun and go back to the Homebrew Menu?",
                                     "Exit" )) return 0;
@@ -4331,6 +4503,7 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
     launcher_kv_load( &l->look, path );
     l->show_hidden = launcher_kv_get_int( &l->look, "show-hidden", 0 ) == 1;
     l->hide_missing = launcher_kv_get_int( &l->look, "hide-missing", 0 ) == 1;
+    l->start_desktop = launcher_kv_get_int( &l->look, "start-desktop", 0 ) == 1;
     if (!launcher_kv_get( &l->look, "browse", l->browse_dir, sizeof(l->browse_dir) ) || !l->browse_dir[0])
         snprintf( l->browse_dir, sizeof(l->browse_dir), "%s", LAUNCHER_DRIVE_C );
 
@@ -4382,6 +4555,7 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
         {
             [SYMBOL_HOME] = { &icon_gamepad_modern, SHELL_ICON },
             [SYMBOL_LIBRARY] = { &icon_grid, SHELL_ICON - 4 },
+            [SYMBOL_DESKTOP] = { &icon_desktop, SHELL_ICON - 4 },
             [SYMBOL_ADD] = { &icon_plus, SHELL_ICON - 4 },
             [SYMBOL_SETTINGS] = { &icon_sliders, SHELL_ICON - 4 },
         };

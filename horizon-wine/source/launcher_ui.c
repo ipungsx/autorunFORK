@@ -1198,6 +1198,10 @@ int ui_poll( struct ui *ui, struct ui_input *input )
         case SDL_FINGERUP:
             x = event.tfinger.x * ui->width;
             y = event.tfinger.y * ui->height;
+            ui->pointer_x = (int)x;
+            ui->pointer_y = (int)y;
+            ui->pointer_down = event.type != SDL_FINGERUP;
+            ui->pointer_moved = 1;
             break;
         /* A mouse stands in for the touch screen; SDL's own copies of touches are skipped. */
         case SDL_MOUSEBUTTONDOWN:
@@ -1206,9 +1210,17 @@ int ui_poll( struct ui *ui, struct ui_input *input )
             type = event.type == SDL_MOUSEBUTTONDOWN ? SDL_FINGERDOWN : SDL_FINGERUP;
             x = event.button.x;
             y = event.button.y;
+            ui->pointer_x = (int)x;
+            ui->pointer_y = (int)y;
+            ui->pointer_down = event.type == SDL_MOUSEBUTTONDOWN;
+            ui->pointer_moved = 1;
             break;
         case SDL_MOUSEMOTION:
-            if (event.motion.which == SDL_TOUCH_MOUSEID || !(event.motion.state & SDL_BUTTON_LMASK)) continue;
+            if (event.motion.which == SDL_TOUCH_MOUSEID) continue;
+            ui->pointer_x = event.motion.x;
+            ui->pointer_y = event.motion.y;
+            ui->pointer_moved = 1;
+            if (!(event.motion.state & SDL_BUTTON_LMASK)) continue;
             type = SDL_FINGERMOTION;
             x = event.motion.x;
             y = event.motion.y;
