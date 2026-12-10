@@ -709,7 +709,12 @@ BOOL WINAPI PostThreadMessageA( DWORD thread, UINT msg, WPARAM wparam, LPARAM lp
  */
 BOOL WINAPI DECLSPEC_HOTPATCH PeekMessageW( MSG *msg_out, HWND hwnd, UINT first, UINT last, UINT flags )
 {
-    return NtUserPeekMessage( msg_out, hwnd, first, last, flags );
+    BOOL ret = NtUserPeekMessage( msg_out, hwnd, first, last, flags );
+
+    autorun_mouse_flush();
+    if (!ret) return FALSE;
+    autorun_mouselook_filter( msg_out, (flags & PM_REMOVE) != 0 );
+    return TRUE;
 }
 
 
@@ -730,7 +735,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH PeekMessageA( MSG *msg, HWND hwnd, UINT first, UIN
  */
 BOOL WINAPI DECLSPEC_HOTPATCH GetMessageW( MSG *msg, HWND hwnd, UINT first, UINT last )
 {
-    return NtUserGetMessage( msg, hwnd, first, last );
+    BOOL ret = NtUserGetMessage( msg, hwnd, first, last );
+
+    autorun_mouse_flush();
+    if (ret > 0) autorun_mouselook_filter( msg, TRUE );
+    return ret;
 }
 
 

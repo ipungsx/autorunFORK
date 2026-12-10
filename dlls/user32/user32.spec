@@ -1029,7 +1029,7 @@
 @ stdcall SetCoalescableTimer(long long long ptr long) NtUserSetTimer
 @ stdcall -import SetCursor(long) NtUserSetCursor
 @ stub SetCursorContents
-@ stdcall -import SetCursorPos(long long) NtUserSetCursorPos
+@ stdcall SetCursorPos(long long)
 @ stdcall SetDebugErrorLevel(long)
 @ stdcall SetDeskWallpaper(str)
 # @ stub SetDesktopColorTransform

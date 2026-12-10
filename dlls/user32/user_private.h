@@ -160,6 +160,8 @@ typedef struct
 
 extern int bitmap_info_size( const BITMAPINFO * info, WORD coloruse );
 extern BOOL get_icon_size( HICON handle, SIZE *size );
+extern void autorun_mouselook_filter( MSG *msg, BOOL remove );
+extern void autorun_mouse_flush(void);
 
 extern struct user_api_hook *user_api;
 LRESULT WINAPI USER_DefDlgProc(HWND, UINT, WPARAM, LPARAM, BOOL);
