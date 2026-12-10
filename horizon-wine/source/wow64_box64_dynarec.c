@@ -446,6 +446,11 @@ static void init_jump_tables(void)
     jmptbl_oom_entry = (uintptr_t)native_next;
 }
 
+static int nx_box64_sep = 2;
+static int nx_box64_weakbarrier = 0;
+static int nx_box64_purge = 0;
+static int nx_box64_purge_age = 1000;
+
 static int *const nx_box64_values[NX_BOX64_OPTION_COUNT] =
 {
     [NX_BOX64_ALIGNED_ATOMICS] = &box64env.dynarec_aligned_atomics,
@@ -461,11 +466,11 @@ static int *const nx_box64_values[NX_BOX64_OPTION_COUNT] =
     [NX_BOX64_NATIVEFLAGS] = &box64env.dynarec_nativeflags,
     [NX_BOX64_NOARCH] = &box64env.dynarec_noarch,
     [NX_BOX64_PAUSE] = &box64env.dynarec_pause,
-    [NX_BOX64_SEP] = &box64env.dynarec_sep,
-    [NX_BOX64_WEAKBARRIER] = &box64env.dynarec_weakbarrier,
+    [NX_BOX64_SEP] = &nx_box64_sep,
+    [NX_BOX64_WEAKBARRIER] = &nx_box64_weakbarrier,
     [NX_BOX64_X87DOUBLE] = &box64env.dynarec_x87double,
-    [NX_BOX64_PURGE] = &box64env.dynarec_purge,
-    [NX_BOX64_PURGE_AGE] = &box64env.dynarec_purge_age,
+    [NX_BOX64_PURGE] = &nx_box64_purge,
+    [NX_BOX64_PURGE_AGE] = &nx_box64_purge_age,
 };
 
 /* Set by the runtime before the first run: the program's .box64.txt. */
@@ -530,19 +535,12 @@ static void init_box64_env(void)
      * trap they cause is wine_nx_box64_callret_trap. Level 1 has no guard and
      * would return into a stale translation. */
     box64env.dynarec_callret = 2;
-    /* SEP: the return site after each CALL is an entry point of its block. A
-     * call into native code leaves the engine, which comes back at that site;
-     * without the entry, the rest of the block is translated again for every
-     * such call. Level 1 covers file-mapped memory only, which is not reported. */
-    box64env.dynarec_sep = 2;
     box64env.dynarec_wait = 1; /* tracked lock ownership for translation faults */
     /* A division by zero raises EXCEPTION_INT_DIVIDE_BY_ZERO, which programs
      * catch, instead of the 0 ARM64's UDIV gives: one compare next to a slow
      * division. The interpreter always checks. */
     box64env.dynarec_div0 = 1;
-    /* Purge ages in 10 ms ticks here (wine_nx_box64_purge_clock): 10 s, the
-     * launcher's default, rather than Box64's 4096 translations. */
-    box64env.dynarec_purge_age = 1000;
+    nx_box64_purge_age = 1000;
     apply_box64_options();
 }
 
@@ -751,34 +749,15 @@ unsigned long long wine_nx_box64_purge_tick_ns = 10000000ull;  /* 10 ms: PURGE_A
 
 void wine_nx_box64_purge_clock(void)
 {
-    static unsigned long long started;
-    unsigned long long now;
-
-    if (!box64env.dynarec_purge || !my_context) return;
-    now = nx_now_ns();
-    if (!started) started = now;
-    __atomic_store_n( &my_context->tick, (uint32_t)((now - started) / wine_nx_box64_purge_tick_ns) + 1, __ATOMIC_RELAXED );
+    if (!nx_box64_purge || !my_context) return;
 }
 
-/* Called with arena_mutex held. Once no more code memory can be had, blocks no
- * thread has entered for BOX64_DYNAREC_PURGE_AGE ticks of the clock above give
- * their room back, as Box64's own PurgeDynarecMap does: a block counts the
- * threads inside it, and with CALLRET one that calls out keeps its count until
- * the call returns into it, so a block a native return address points into is
- * never taken. Blocks translated before the purge was on count nothing and are
- * left alone, as are ones never entered (tick 0), unfinished or already gone.
- * FreeDynablock takes the lock back, so the lock is dropped around it; the
- * translator lock, which the caller holds, keeps every other free out. */
 static int purge_needed( unsigned long long now )
 {
-    if (!box64env.dynarec_purge || !wine_nx_box64_holds_translator_lock()) return 0;
-    if (!wine_nx_box64_code_limit && !arenas_exhausted && arena_count < NX_MAX_ARENAS && !retry_at) return 0;
-    return now - last_purge >= wine_nx_box64_purge_interval_ns;
+    (void)now;
+    return 0;
 }
 
-/* Below an eighth of the code memory free, cold blocks are looked for before
- * the last hole goes: what a purge frees waits out its quarantine, and until
- * it comes back every block the program meets is interpreted. */
 static int low_on_room(void)
 {
     unsigned long long total = wine_nx_box64_code_limit ? wine_nx_box64_code_limit : wine_nx_box64_arena_bytes;
@@ -789,49 +768,7 @@ static int low_on_room(void)
 
 static void purge_locked( unsigned long long now )
 {
-    static dynablock_t *batch[NX_PURGE_BATCH];
-    uint32_t tick = __atomic_load_n( &my_context->tick, __ATOMIC_RELAXED );
-    unsigned int i, count = 0, freed = 0;
-    unsigned long long bytes = 0, started = nx_now_ns();
-
     last_purge = now;
-    for (i = 0; i < arena_count && count < NX_PURGE_BATCH; i++)
-    {
-        struct nx_arena *arena = &arenas[i];
-        uint32_t offset = 0;
-
-        while (offset < arena->alloc.size && count < NX_PURGE_BATCH)
-        {
-            const struct code_chunk *chunk = code_chunk_at( &arena->alloc, offset );
-            dynablock_t *db;
-
-            if (!chunk->free && (db = chunk_block( arena, offset + CODE_ARENA_HEADER )))
-            {
-                uint32_t entered = __atomic_load_n( &db->tick, __ATOMIC_RELAXED );
-
-                if (entered && db->done && !db->gone && tick > entered &&
-                    tick - entered >= (uint32_t)box64env.dynarec_purge_age &&
-                    !__atomic_load_n( &db->in_used, __ATOMIC_ACQUIRE ))
-                    batch[count++] = db;
-            }
-            offset += chunk->size;
-        }
-    }
-    pthread_mutex_unlock( &arena_mutex );
-    for (i = 0; i < count; i++)
-    {
-        dynablock_t *db = batch[i];
-
-        if (db->gone || __atomic_load_n( &db->in_used, __ATOMIC_ACQUIRE )) continue;
-        bytes += db->size;
-        FreeDynablock( db, 0, 1 );
-        freed++;
-    }
-    pthread_mutex_lock( &arena_mutex );
-    __atomic_add_fetch( &wine_nx_box64_purges, 1, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_box64_purged_blocks, freed, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_box64_purged_bytes, bytes, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_box64_purge_ns, nx_now_ns() - started, __ATOMIC_RELAXED );
 }
 
 /* Called with arena_mutex held: a chunk of size bytes from any arena, or 0. */
@@ -941,7 +878,7 @@ int wine_nx_box64_code_room(void)
         release_quarantine_locked( now );
         pthread_mutex_unlock( &arena_mutex );
     }
-    return !__atomic_load_n( &arenas_full, __ATOMIC_RELAXED ) || box64env.dynarec_purge;
+    return !__atomic_load_n( &arenas_full, __ATOMIC_RELAXED ) || nx_box64_purge;
 }
 
 /* For the tests: purge from now on, blocks become cold after age translations,
@@ -953,8 +890,8 @@ void wine_nx_box64_test_purge( unsigned int age, size_t headroom, unsigned long 
      * drivers translate a block in about that. */
     wine_nx_box64_purge_tick_ns = 1000;
     pthread_mutex_lock( &arena_mutex );
-    box64env.dynarec_purge = 1;
-    box64env.dynarec_purge_age = age;
+    nx_box64_purge = 1;
+    nx_box64_purge_age = (int)age;
     wine_nx_box64_code_limit = wine_nx_box64_dynarec_bytes + quarantine_bytes + headroom;
     wine_nx_box64_quarantine_ns = quarantine_ns;
     wine_nx_box64_purge_interval_ns = 0;

@@ -190,7 +190,7 @@ function(wine_nx_add_box64_core target)
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_arch.c" arch_source)
     wine_nx_box64_patch(arch_source
         "void adjust_arch(dynablock_t* db, x64emu_t* emu, arm_signal_context_t* p, uintptr_t x64pc)"
-        "void wine_nx_box64_adjust_arch(dynablock_t* db, x64emu_t* emu, uint32_t pstate, const __uint128_t* vregs, uintptr_t x64pc)"
+        "#undef PSTATE\n#define PSTATE(p) (pstate)\nvoid wine_nx_box64_adjust_arch(dynablock_t* db, x64emu_t* emu, uint32_t pstate, const __uint128_t* vregs, uintptr_t x64pc)"
         "recover register caches from a native exception context")
     wine_nx_box64_patch(arch_source [=[    struct fpsimd_context *fpsimd = NULL;
     // find fpsimd struct
@@ -204,7 +204,6 @@ function(wine_nx_add_box64_core target)
         }
     }
 ]=] "" "use the supplied SIMD registers")
-    string(REPLACE "PSTATE(p)" "pstate" arch_source "${arch_source}")
     string(REPLACE "p->uc_mcontext.pstate" "pstate" arch_source "${arch_source}")
     string(REPLACE "fpsimd->vregs" "vregs" arch_source "${arch_source}")
     string(REPLACE "fpsimd" "vregs" arch_source "${arch_source}")
@@ -284,8 +283,8 @@ function(wine_nx_add_box64_core target)
         "static int static_alive[MAX_INSTS+2];\nstatic void recurse_mark_alive(dynarec_native_t* dyn, int i)\n{\n    int top = 0;\n    if(dyn->insts[i].x64.alive)\n        return;\n    dyn->insts[i].x64.alive = 1;\n    static_alive[top++] = i;\n    while(top) {\n        i = static_alive[--top];\n        if(dyn->insts[i].x64.jmp && dyn->insts[i].x64.jmp_insts!=-1) {\n            int jmpto = dyn->insts[i].x64.jmp_insts;\n            if(!dyn->insts[jmpto].x64.alive) {\n                dyn->insts[jmpto].x64.alive = 1;\n                static_alive[top++] = jmpto;\n            }\n        }\n        if(i<dyn->size-1 && dyn->insts[i].x64.has_next && !dyn->insts[i+1].x64.alive) {\n            dyn->insts[i+1].x64.alive = 1;\n            static_alive[top++] = i+1;\n        }\n    }\n}"
         "walk alive marks without recursion")
     wine_nx_box64_patch(native_source
-        "    uint32_t prot = getProtection_fast(addr);"
-        "    extern int wine_nx_box64_translate_allowed(uintptr_t);\n    if(!is32bits && !wine_nx_box64_translate_allowed(addr)) return NULL;\n    uint32_t prot = getProtection_fast(addr);"
+        "    }\n    uint32_t prot = getProtection_fast(addr);\n#ifndef _WIN32"
+        "    }\n    extern int wine_nx_box64_translate_allowed(uintptr_t);\n    if(!is32bits && !wine_nx_box64_translate_allowed(addr)) return NULL;\n    uint32_t prot = getProtection_fast(addr);\n#ifndef _WIN32"
         "refuse AMD64 blocks beginning with unsupported vector prefixes")
     wine_nx_box64_patch(native_source "void ClearCache(void* start, size_t len)\n{\n#if defined(ARM64)"
         "${split_map_decl}void ClearCache(void* start, size_t len)\n{\n    DynarecMapClearCache(start, len);\n#if 0"

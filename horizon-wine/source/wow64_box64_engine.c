@@ -989,3 +989,35 @@ NTSTATUS wine_nx_box64_run_amd64( AMD64_CONTEXT *context, ULONG_PTR gs_base,
     __atomic_sub_fetch( &wine_nx_box64_live_engines, 1, __ATOMIC_RELAXED );
     return status;
 }
+
+int VolatileFenceGetLevel( uintptr_t ip, int default_level, int *needs_fence )
+{
+    (void)ip;
+    if (needs_fence) *needs_fence = 0;
+    return default_level;
+}
+
+int VolatileFenceNeedsUnityFence( uintptr_t ip, int64_t disp )
+{
+    (void)ip;
+    (void)disp;
+    return 0;
+}
+
+int isRangeHB_EXE( uintptr_t start, uintptr_t end )
+{
+    (void)start;
+    (void)end;
+    return 0;
+}
+
+int isAddressHB_EXE( uintptr_t addr )
+{
+    (void)addr;
+    return 0;
+}
+
+void markSingleStep(void)
+{
+}
+
