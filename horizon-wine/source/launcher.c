@@ -4043,6 +4043,105 @@ static int desktop_launch_path( void *opaque, const char *path, char *target, si
     return start_program( l, &program, target, size );
 }
 
+static int desktop_launch_path_ex( void *opaque, const char *path,
+                                   const struct launcher_desktop_launch_opts *opts,
+                                   char *target, size_t size )
+{
+    struct launcher *l = opaque;
+    struct program program;
+    int index, ok;
+    char file_path[512], cmdline[2048];
+
+    if (!opts)
+        return desktop_launch_path( opaque, path, target, size );
+
+    if ((index = find_program( l, path )) >= 0 &&
+        !opts->windowed && !opts->installer_handoff &&
+        (!opts->args || !opts->args[0]) && (!opts->cwd || !opts->cwd[0]))
+    {
+        ok = start_program( l, &l->programs[index], target, size );
+        if (ok && opts->return_to_desktop)
+        {
+            runtime_file( l, "return-to-desktop.txt", file_path, sizeof(file_path) );
+            write_line( file_path, "1" );
+        }
+        return ok;
+    }
+
+    if (index >= 0) program = l->programs[index];
+    else if (!describe_program( l, &program, path ))
+    {
+        ui_message( &l->ui, "Run program", "Autorun cannot run this executable." );
+        return 0;
+    }
+    if (opts->windowed && index < 0)
+        program.settings.d3d = LAUNCHER_D3D_WINE;
+
+    ok = start_program( l, &program, target, size );
+    if (!ok) return 0;
+
+    if (opts->args && opts->args[0] &&
+        launcher_command_line( program.dos, opts->args, cmdline, sizeof(cmdline) ))
+    {
+        runtime_file( l, "run-next-args.txt", file_path, sizeof(file_path) );
+        write_line( file_path, cmdline );
+    }
+    if (opts->cwd && opts->cwd[0])
+    {
+        runtime_file( l, "run-next-cwd.txt", file_path, sizeof(file_path) );
+        write_line( file_path, opts->cwd );
+    }
+    if (opts->windowed)
+    {
+        runtime_file( l, "run-next-windowed.txt", file_path, sizeof(file_path) );
+        write_line( file_path, "1" );
+    }
+    if (opts->installer_handoff)
+    {
+        runtime_file( l, "handoff-mode.txt", file_path, sizeof(file_path) );
+        write_line( file_path, "1" );
+    }
+    if (opts->return_to_desktop)
+    {
+        runtime_file( l, "return-to-desktop.txt", file_path, sizeof(file_path) );
+        write_line( file_path, "1" );
+    }
+    return 1;
+}
+
+static int desktop_remove_game( void *opaque, int index )
+{
+    struct launcher *l = opaque;
+    int keep;
+
+    if (index < 0 || index >= l->visible_count) return 0;
+    keep = l->visible[index];
+    l->programs[keep].removed = 1;
+    if (!save_library( l ))
+    {
+        l->programs[keep].removed = 0;
+        return 0;
+    }
+    rebuild_lists( l, -1 );
+    return 1;
+}
+
+static int desktop_rename_game( void *opaque, int index, const char *new_title )
+{
+    struct launcher *l = opaque;
+    int keep;
+    struct program *p;
+
+    if (index < 0 || index >= l->visible_count || !new_title) return 0;
+    keep = l->visible[index];
+    p = &l->programs[keep];
+    snprintf( p->settings.title, sizeof(p->settings.title), "%s", new_title );
+    save_program_settings( l, p );
+    save_library( l );
+    rebuild_lists( l, keep );
+    return 1;
+}
+
 static int desktop_add_path( void *opaque, const char *path )
 {
     struct launcher *l = opaque;
@@ -4110,6 +4209,8 @@ static enum launcher_desktop_result run_desktop( struct launcher *l, char *targe
         .runtime_dir = l->options->runtime_dir,
         .drive_c = LAUNCHER_DRIVE_C,
         .build = l->options->build,
+        .address_space_bits = l->options->address_space_bits,
+        .emummc = l->options->emummc,
         .machine_of = l->options->machine_of,
         .list_usb = l->options->list_usb,
         .game_count = desktop_game_count,
@@ -4117,7 +4218,10 @@ static enum launcher_desktop_result run_desktop( struct launcher *l, char *targe
         .pump_icons = desktop_pump_icons,
         .launch_game = desktop_launch_game,
         .launch_path = desktop_launch_path,
+        .launch_path_ex = desktop_launch_path_ex,
         .add_path = desktop_add_path,
+        .remove_game = desktop_remove_game,
+        .rename_game = desktop_rename_game,
         .game_options = desktop_game_options,
         .open_settings = desktop_open_settings,
     };
@@ -4131,8 +4235,17 @@ static int run_library( struct launcher *l, char *target, size_t size )
     struct ui_input input;
     /* Home lists what has been played, so until something has it opens the library. */
     int home = l->history_count > 0;
+    char ret_desktop[512];
+    int force_desktop = 0;
 
-    if (l->start_desktop)
+    runtime_file( l, "return-to-desktop.txt", ret_desktop, sizeof(ret_desktop) );
+    if (file_exists( ret_desktop ))
+    {
+        remove( ret_desktop );
+        force_desktop = 1;
+    }
+
+    if (l->start_desktop || force_desktop)
     {
         enum launcher_desktop_result dres = run_desktop( l, target, size );
         if (dres == LAUNCHER_DESKTOP_LAUNCH) return 1;

@@ -1206,7 +1206,20 @@ int ui_poll( struct ui *ui, struct ui_input *input )
         /* A mouse stands in for the touch screen; SDL's own copies of touches are skipped. */
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
-            if (event.button.which == SDL_TOUCH_MOUSEID || event.button.button != SDL_BUTTON_LEFT) continue;
+            if (event.button.which == SDL_TOUCH_MOUSEID) continue;
+            if (event.button.button == SDL_BUTTON_RIGHT)
+            {
+                if (event.type == SDL_MOUSEBUTTONDOWN)
+                {
+                    ui->pointer_x = ui->pointer_rx = event.button.x;
+                    ui->pointer_y = ui->pointer_ry = event.button.y;
+                    ui->pointer_rclick = 1;
+                    ui->pointer_moved = 1;
+                    ui->busy_until = SDL_GetTicks() + 220;
+                }
+                continue;
+            }
+            if (event.button.button != SDL_BUTTON_LEFT) continue;
             type = event.type == SDL_MOUSEBUTTONDOWN ? SDL_FINGERDOWN : SDL_FINGERUP;
             x = event.button.x;
             y = event.button.y;

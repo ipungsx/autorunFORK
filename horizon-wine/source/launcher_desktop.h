@@ -31,6 +31,15 @@ struct launcher_desktop_game
     int icon_h;
 };
 
+struct launcher_desktop_launch_opts
+{
+    const char *args;
+    const char *cwd;
+    int windowed;
+    int installer_handoff;
+    int return_to_desktop;
+};
+
 struct launcher_desktop_ctx
 {
     struct ui *ui;
@@ -38,6 +47,8 @@ struct launcher_desktop_ctx
     const char *runtime_dir;
     const char *drive_c;
     const char *build;
+    int address_space_bits;
+    int emummc;
 
     int (*machine_of)( const char *path, unsigned short *machine );
     int (*list_usb)( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -47,7 +58,11 @@ struct launcher_desktop_ctx
     void (*pump_icons)( void *opaque );
     int  (*launch_game)( void *opaque, int index, char *target, size_t size );
     int  (*launch_path)( void *opaque, const char *path, char *target, size_t size );
+    int  (*launch_path_ex)( void *opaque, const char *path, const struct launcher_desktop_launch_opts *opts,
+                            char *target, size_t size );
     int  (*add_path)( void *opaque, const char *path );
+    int  (*remove_game)( void *opaque, int index );
+    int  (*rename_game)( void *opaque, int index, const char *new_title );
     int  (*game_options)( void *opaque, int index, char *target, size_t size );
     void (*open_settings)( void *opaque );
 };

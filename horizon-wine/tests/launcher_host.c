@@ -420,6 +420,21 @@ static void on_frame( SDL_Renderer *renderer )
             wait_frames = 1;
             return;
         }
+        if (sscanf( line, "rclick %d %d", &x, &y ) == 2)
+        {
+            SDL_Event event = {0};
+            event.type = SDL_MOUSEBUTTONDOWN;
+            event.button.button = SDL_BUTTON_RIGHT;
+            event.button.state = SDL_PRESSED;
+            event.button.x = x;
+            event.button.y = y;
+            SDL_PushEvent( &event );
+            event.type = SDL_MOUSEBUTTONUP;
+            event.button.state = SDL_RELEASED;
+            SDL_PushEvent( &event );
+            wait_frames = 1;
+            return;
+        }
         if (sscanf( line, "wait %d", &x ) == 1)
         {
             wait_frames = x;
