@@ -564,6 +564,13 @@ NTSTATUS wow64_wine_spawnvp( void *args )
 static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, int unixdir,
                                const RTL_USER_PROCESS_PARAMETERS *params )
 {
+#ifdef __SWITCH__
+    (void)attr;
+    (void)unix_name;
+    (void)unixdir;
+    (void)params;
+    return STATUS_NOT_IMPLEMENTED;
+#else
     pid_t pid;
     int fd[2], stdin_fd = -1, stdout_fd = -1;
     char **argv;
@@ -653,6 +660,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
     return status;
+#endif
 }
 
 static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_t **handles, data_size_t *handles_len )
@@ -778,6 +786,35 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
             machine = main_image_info.Machine;
     }
+#ifdef __SWITCH__
+    {
+        extern NTSTATUS wine_nx_handoff_child_process( const char *unix_name,
+                                                       const WCHAR *cmdline, size_t cmdline_chars,
+                                                       const WCHAR *curdir, size_t curdir_chars,
+                                                       USHORT machine ) __attribute__((weak));
+
+        if (file_handle)
+        {
+            NtClose( file_handle );
+            file_handle = 0;
+        }
+        if (unixdir != -1)
+        {
+            close( unixdir );
+            unixdir = -1;
+        }
+        if (&wine_nx_handoff_child_process)
+            status = wine_nx_handoff_child_process( unix_name,
+                                                    params ? params->CommandLine.Buffer : NULL,
+                                                    params ? params->CommandLine.Length / sizeof(WCHAR) : 0,
+                                                    params ? params->CurrentDirectory.DosPath.Buffer : NULL,
+                                                    params ? params->CurrentDirectory.DosPath.Length / sizeof(WCHAR) : 0,
+                                                    machine );
+        else
+            status = STATUS_NOT_IMPLEMENTED;
+        goto done;
+    }
+#endif
     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
         goto done;
     env_size = get_env_size( params, &winedebug );

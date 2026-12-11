@@ -199,7 +199,10 @@ void compositor_gl_draw( struct compositor_gl *comp, const struct compositor_gl_
     int i;
 
     gl->Viewport( 0, 0, comp->screen_width, comp->screen_height );
-    gl->ClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+    if (comp->desktop_backdrop)
+        gl->ClearColor( 0.0f, 0.42f, 0.44f, 1.0f );
+    else
+        gl->ClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
     gl->Clear( GL_COLOR_BUFFER_BIT );
     gl->UseProgram( comp->program );
     gl->BindVertexArray( comp->vertex_array );

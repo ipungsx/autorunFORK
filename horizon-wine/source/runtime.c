@@ -1427,7 +1427,202 @@ static int read_first_line( const char *path, char *line, size_t size )
 /* run-next.txt is a queue, a program to a line, started one after another by
  * the runtime starting itself again: the components setup goes before a game
  * fix's setup, which goes before its game. */
-#define RUN_NEXT WINE_NX_RUNTIME_ROOT "/run-next.txt"
+#define RUN_NEXT           WINE_NX_RUNTIME_ROOT "/run-next.txt"
+#define RUN_NEXT_ARGS      WINE_NX_RUNTIME_ROOT "/run-next-args.txt"
+#define RUN_NEXT_CWD       WINE_NX_RUNTIME_ROOT "/run-next-cwd.txt"
+#define RUN_NEXT_WINDOWED  WINE_NX_RUNTIME_ROOT "/run-next-windowed.txt"
+#define HANDOFF_MODE_FILE  WINE_NX_RUNTIME_ROOT "/handoff-mode.txt"
+#define HANDOFF_HOPS_FILE  WINE_NX_RUNTIME_ROOT "/handoff-hops.txt"
+#define RETURN_TO_DESKTOP  WINE_NX_RUNTIME_ROOT "/return-to-desktop.txt"
+#define HANDOFF_MAX_HOPS   8
+
+static int runtime_components_run;
+static int runtime_windowed_mode;
+static int runtime_handoff_mode;
+static int runtime_handoff_hops;
+
+static int ascii_lower( int c )
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+static int ascii_strcasestr( const char *haystack, const char *needle )
+{
+    size_t nlen;
+
+    if (!haystack || !needle || !needle[0]) return 0;
+    nlen = strlen( needle );
+    for (; *haystack; haystack++)
+    {
+        size_t i = 0;
+
+        while (i < nlen && haystack[i] && ascii_lower( (unsigned char)haystack[i] ) == ascii_lower( (unsigned char)needle[i] ))
+            i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static const char *path_base_any( const char *path )
+{
+    const char *base = path;
+
+    if (!path) return "";
+    for (; *path; path++)
+        if (*path == '/' || *path == '\\') base = path + 1;
+    return base;
+}
+
+static int has_ext_ci( const char *path, const char *ext )
+{
+    size_t plen, elen;
+
+    if (!path || !ext) return 0;
+    plen = strlen( path );
+    elen = strlen( ext );
+    if (plen < elen) return 0;
+    return !strcasecmp( path + plen - elen, ext );
+}
+
+static int is_windows_tool_path( const char *path )
+{
+    if (!path || !path[0]) return 0;
+    return ascii_strcasestr( path, "/windows/system32/" ) ||
+           ascii_strcasestr( path, "/windows/syswow64/" ) ||
+           ascii_strcasestr( path, "\\windows\\system32\\" ) ||
+           ascii_strcasestr( path, "\\windows\\syswow64\\" ) ||
+           has_ext_ci( path, ".tmp" );
+}
+
+static int is_installer_or_shell_name( const char *path )
+{
+    const char *base = path_base_any( path );
+
+    if (!base[0]) return 0;
+    if (has_ext_ci( base, ".tmp" )) return 1;
+    return ascii_strcasestr( base, "setup" ) ||
+           ascii_strcasestr( base, "install" ) ||
+           ascii_strcasestr( base, "unins" ) ||
+           ascii_strcasestr( base, "msiexec" ) ||
+           ascii_strcasestr( base, "redist" ) ||
+           ascii_strcasestr( base, "dxsetup" ) ||
+           ascii_strcasestr( base, "oalinst" ) ||
+           ascii_strcasestr( base, "physx" ) ||
+           ascii_strcasestr( base, "dotnet" ) ||
+           ascii_strcasestr( base, "explorer" ) ||
+           ascii_strcasestr( base, "winefile" ) ||
+           ascii_strcasestr( base, "winecfg" ) ||
+           ascii_strcasestr( base, "regedit" ) ||
+           ascii_strcasestr( base, "taskmgr" ) ||
+           ascii_strcasestr( base, "notepad" ) ||
+           ascii_strcasestr( base, "launcher" ) ||
+           ascii_strcasestr( base, "patch" ) ||
+           ascii_strcasestr( base, "update" ) ||
+           ascii_strcasestr( base, "extract" ) ||
+           ascii_strcasestr( base, "sfx" ) ||
+           !strcasecmp( base, "cmd.exe" ) ||
+           !strcasecmp( base, "control.exe" );
+}
+
+static int is_shell_parent_name( const char *path )
+{
+    const char *base = path_base_any( path );
+
+    return !strcasecmp( base, "explorer.exe" ) ||
+           !strcasecmp( base, "winefile.exe" ) ||
+           !strcasecmp( base, "cmd.exe" ) ||
+           !strcasecmp( base, "start.exe" );
+}
+
+/* Block Wine background services and crash handlers so games and installers are not hijacked. */
+static int is_handoff_blocked_target( const char *base, const char *cmdline_utf8, int from_shell )
+{
+    static const char *const always_blocked[] =
+    {
+        "services.exe", "winedevice.exe", "plugplay.exe", "rpcss.exe",
+        "svchost.exe", "conhost.exe", "winemenubuilder.exe", "wineboot.exe",
+        "winedbg.exe", "werfault.exe", "wermgr.exe",
+        "crashpad_handler.exe", "crashreporter.exe", "bugsplat.exe",
+        "unitycrashhandler32.exe", "unitycrashhandler64.exe",
+        "steam.exe", "steamwebhelper.exe", "steamservice.exe",
+        "epicgameslauncher.exe", "eadesktop.exe", "upc.exe", "uplay.exe",
+        "origin.exe", "battlenet.exe", "galaxyclient.exe", "dxdiag.exe",
+    };
+    static const char *const aux_blocked[] =
+    {
+        "cmd.exe", "powershell.exe", "pwsh.exe", "rundll32.exe", "regsvr32.exe",
+        "netsh.exe", "sc.exe", "taskkill.exe", "icacls.exe", "cacls.exe",
+        "attrib.exe", "reg.exe", "schtasks.exe", "wevtutil.exe", "lodctr.exe",
+        "unlodctr.exe", "vssadmin.exe", "wmic.exe", "timeout.exe", "ping.exe",
+        "findstr.exe", "where.exe", "chcp.com", "start.exe", "ngen.exe",
+        "mscorsvw.exe", "sppsvc.exe", "trustedinstaller.exe",
+    };
+    size_t i;
+
+    if (!base || !base[0]) return 1;
+    if (!strcasecmp( base, "explorer.exe" ) && ascii_strcasestr( cmdline_utf8, "/desktop" )) return 1;
+    for (i = 0; i < sizeof(always_blocked) / sizeof(always_blocked[0]); i++)
+        if (!strcasecmp( base, always_blocked[i] )) return 1;
+    if (!from_shell)
+    {
+        for (i = 0; i < sizeof(aux_blocked) / sizeof(aux_blocked[0]); i++)
+            if (!strcasecmp( base, aux_blocked[i] )) return 1;
+    }
+    return 0;
+}
+
+static void utf16_to_utf8_buf( const WCHAR *src, size_t chars, char *dst, size_t dst_size )
+{
+    size_t i, out = 0;
+
+    if (!dst || !dst_size) return;
+    dst[0] = 0;
+    if (!src || !chars) return;
+    for (i = 0; i < chars && src[i]; i++)
+    {
+        unsigned int c = src[i];
+        char tmp[4];
+        size_t n;
+
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < chars && (src[i + 1] & 0xfc00) == 0xdc00)
+        {
+            c = 0x10000 + ((c - 0xd800) << 10) + (src[i + 1] - 0xdc00);
+            i++;
+        }
+        else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
+        if (c == '\r' || c == '\n') c = ' ';
+        if (c < 0x80) { tmp[0] = (char)c; n = 1; }
+        else if (c < 0x800) { tmp[0] = (char)(0xc0 | (c >> 6)); tmp[1] = (char)(0x80 | (c & 0x3f)); n = 2; }
+        else if (c < 0x10000)
+        {
+            tmp[0] = (char)(0xe0 | (c >> 12));
+            tmp[1] = (char)(0x80 | ((c >> 6) & 0x3f));
+            tmp[2] = (char)(0x80 | (c & 0x3f));
+            n = 3;
+        }
+        else
+        {
+            tmp[0] = (char)(0xf0 | (c >> 18));
+            tmp[1] = (char)(0x80 | ((c >> 12) & 0x3f));
+            tmp[2] = (char)(0x80 | ((c >> 6) & 0x3f));
+            tmp[3] = (char)(0x80 | (c & 0x3f));
+            n = 4;
+        }
+        if (out + n >= dst_size) break;
+        memcpy( dst + out, tmp, n );
+        out += n;
+    }
+    dst[out] = 0;
+}
+
+static void clear_handoff_files( void )
+{
+    remove( RUN_NEXT_ARGS );
+    remove( RUN_NEXT_CWD );
+    remove( RUN_NEXT_WINDOWED );
+    remove( HANDOFF_MODE_FILE );
+    remove( HANDOFF_HOPS_FILE );
+}
 
 static int run_next_push( const char *target )
 {
@@ -1872,7 +2067,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     RTL_USER_PROCESS_PARAMETERS *params;
     int api = game_settings_d3d_api( WINE_ROOT, target, main_image_info.Machine );
     char nt_path[640], dll_path[1024], current_dir[512];
-    char cmdline[1024], args_buf[896], args_path[512];
+    char cmdline[2048], args_buf[1920], args_path[512];
     char fex_environment[NX_FEX_OPTION_COUNT * 80];
     size_t chars, size, i, fex_environment_size;
     WCHAR *cursor;
@@ -1899,6 +2094,16 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     }
     fex_environment_size = runtime_fex_environment( target, fex_environment, sizeof(fex_environment) );
     dos_dirname( dos_path, current_dir, sizeof(current_dir) );
+    if (!runtime_components_run && read_first_line( RUN_NEXT_CWD, args_path, sizeof(args_path) ))
+    {
+        remove( RUN_NEXT_CWD );
+        if (args_path[0])
+        {
+            snprintf( current_dir, sizeof(current_dir), "%s", args_path );
+            slash_to_backslash( current_dir );
+            log_line( "[CWD] from run-next-cwd.txt; CurrentDirectory='%s'", current_dir );
+        }
+    }
     snprintf( nt_path, sizeof(nt_path), "\\??\\%s", dos_path );
     if (vkd3d.installed &&
         launcher_vkd3d_version_directory( main_image_info.Machine, vkd3d.bundled ? "" : vkd3d.version,
@@ -1956,7 +2161,14 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (!launcher_command_line( dos_path, runtime_gears_startup ? GEARS_STARTUP_ARGS : "",
                                 cmdline, sizeof(cmdline) )) return NULL;
     cmdline_str = cmdline;
-    if (target[1] != ':' && launcher_args_path( target, args_path, sizeof(args_path) ) &&
+    if (!runtime_components_run && read_first_line( RUN_NEXT_ARGS, args_buf, sizeof(args_buf) ) && args_buf[0])
+    {
+        remove( RUN_NEXT_ARGS );
+        snprintf( cmdline, sizeof(cmdline), "%s", args_buf );
+        cmdline_str = cmdline;
+        log_line( "[ARGS] from run-next-args.txt; CommandLine='%s'", cmdline_str );
+    }
+    else if (target[1] != ':' && launcher_args_path( target, args_path, sizeof(args_path) ) &&
         read_first_line( args_path, args_buf, sizeof(args_buf) ) &&
         launcher_command_line( dos_path, args_buf, cmdline, sizeof(cmdline) ))
     {
@@ -1993,11 +2205,11 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     params->AllocationSize = size;
     params->Size = size;
     params->Flags = PROCESS_PARAMS_FLAG_NORMALIZED;
-    /* The Switch runtime presents one foreground desktop application.  Use
-     * the standard Win32 startup hint so applications maximize their own
-     * top-level window while dialogs and child windows keep normal sizing. */
+    /* Games maximize by default; installers and Windows utilities keep normal
+     * window sizing over the teal desktop backdrop. */
     params->dwFlags = STARTF_USESHOWWINDOW;
-    params->wShowWindow = SW_SHOWMAXIMIZED;
+    params->wShowWindow = runtime_windowed_mode ? SW_SHOWNORMAL : SW_SHOWMAXIMIZED;
+    wine_nx_compositor_set_backdrop( runtime_windowed_mode );
     params->ProcessGroupId = GetCurrentProcessId();
 
     cursor = (WCHAR *)(params + 1);
@@ -3448,13 +3660,88 @@ static void release_thread_local_pages( void )
 #define COMPONENTS_VERSION 1
 #define COMPONENTS_SETUP   WINE_NX_RUNTIME_WINDOWS "/autorun-setup.exe"
 #define COMPONENTS_DONE    WINE_NX_RUNTIME_ROOT "/registry/components-1.done"
-static int runtime_components_run;
 /* The program this runtime started, for game_fixes_finish when it ends. */
 static char runtime_program[512];
 
 /* The exit code the program gave NtTerminateProcess (dlls/ntdll/unix/process.c);
  * ~0 while it has not ended by itself. */
 unsigned int wine_nx_program_exit_code = ~0u;
+
+/* Horizon OS runs one process at a time: installers and Windows shells hand off
+ * child PE launches by saving the child path/args/cwd and exiting before the
+ * parent deletes temporary extracted files. */
+NTSTATUS wine_nx_handoff_child_process( const char *unix_name,
+                                        const WCHAR *cmdline, size_t cmdline_chars,
+                                        const WCHAR *curdir, size_t curdir_chars,
+                                        USHORT machine )
+{
+    static int handoff_active;
+    extern int horizon_registry_flush( void );
+    char cmd_utf8[1920], cwd_utf8[512], hops_buf[32];
+    const char *base;
+    USHORT check_machine = 0;
+    int from_shell, allow, windowed;
+
+    (void)machine;
+    if (!unix_name || !unix_name[0]) return STATUS_NOT_IMPLEMENTED;
+    base = path_base_any( unix_name );
+    utf16_to_utf8_buf( cmdline, cmdline_chars, cmd_utf8, sizeof(cmd_utf8) );
+    utf16_to_utf8_buf( curdir, curdir_chars, cwd_utf8, sizeof(cwd_utf8) );
+    from_shell = is_shell_parent_name( runtime_program );
+
+    if (is_handoff_blocked_target( base, cmd_utf8, from_shell ))
+    {
+        log_line( "[HANDOFF] skipped background/helper process %s", base );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    allow = runtime_handoff_mode ||
+            is_installer_or_shell_name( runtime_program ) ||
+            has_ext_ci( unix_name, ".tmp" ) ||
+            !strcasecmp( base, "msiexec.exe" );
+    if (!allow)
+    {
+        log_line( "[HANDOFF] ignored child %s (handoff mode off)", base );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (runtime_handoff_hops >= HANDOFF_MAX_HOPS)
+    {
+        log_line( "[HANDOFF] hop limit (%d) reached for %s", HANDOFF_MAX_HOPS, base );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (!envHasNextLoad() || !own_nro[0])
+    {
+        log_line( "[HANDOFF] loader cannot relaunch Autorun for %s", base );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (runtime_target_machine( unix_name, &check_machine ) != STATUS_SUCCESS)
+    {
+        log_line( "[HANDOFF] unsupported PE image %s", unix_name );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (__atomic_exchange_n( &handoff_active, 1, __ATOMIC_SEQ_CST ))
+        return STATUS_NOT_IMPLEMENTED;
+
+    horizon_registry_flush();
+    clear_handoff_files();
+    if (cmd_utf8[0]) write_line( RUN_NEXT_ARGS, cmd_utf8 );
+    if (cwd_utf8[0]) write_line( RUN_NEXT_CWD, cwd_utf8 );
+    windowed = runtime_windowed_mode || is_installer_or_shell_name( unix_name ) || is_windows_tool_path( unix_name );
+    if (windowed) write_line( RUN_NEXT_WINDOWED, "1" );
+    write_line( HANDOFF_MODE_FILE, "1" );
+    snprintf( hops_buf, sizeof(hops_buf), "%d", runtime_handoff_hops + 1 );
+    write_line( HANDOFF_HOPS_FILE, hops_buf );
+    if (!run_next_push( unix_name ))
+    {
+        __atomic_store_n( &handoff_active, 0, __ATOMIC_RELEASE );
+        log_line( "[HANDOFF] failed to queue %s in run-next.txt", unix_name );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    log_line( "[HANDOFF] switching to %s (hop %d, windowed=%d)", unix_name, runtime_handoff_hops + 1, windowed );
+    wine_nx_leave_process( "child process handoff" );
+    return STATUS_SUCCESS;
+}
 
 /* The components setup takes the program's place when it has not run on this
  * card; the program goes to run-next.txt, which the runtime started again
@@ -3652,9 +3939,9 @@ static int return_to_launcher( void )
             game_fixes_finish( RUNTIME_DIR, runtime_program, wine_nx_program_exit_code, line, sizeof(line) ))
             log_line( "%s", line );
     }
-    /* A program waiting in run-next.txt (after the components setup) is started
-     * by the runtime started again, whether or not the launcher would be. */
-    if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&
+    /* A program waiting in run-next.txt (or a desktop tool/installer requesting
+     * return-to-desktop.txt) restarts Autorun even when reopen-the-launcher is off. */
+    if (!still_lent && (runtime_reopen_launcher || !access( RUN_NEXT, F_OK ) || !access( RETURN_TO_DESKTOP, F_OK )) &&
         envHasNextLoad() && own_nro[0] && R_SUCCEEDED( envSetNextLoad( own_nro, own_nro ) ))
     {
         log_step( "starting this program again for the launcher" );
@@ -4072,8 +4359,9 @@ int main( int argc, char **argv )
         int chosen;
 
         /* Without a program on the command line, let the user choose one;
-         * target.txt only preselects the last choice. The launcher draws with
-         * SDL, so the console gives up the screen until it returns. */
+         * target.txt only preselects the last choice. Clear any leftover
+         * one-shot handoff files before entering the launcher. */
+        clear_handoff_files();
         read_first_line( RUNTIME_DIR "/target.txt", target, sizeof(target) );
         pthread_mutex_lock( &log_mutex );
         if (log_file) fflush( log_file );
@@ -4133,6 +4421,24 @@ int main( int argc, char **argv )
 
     run_components_first( target, sizeof(target) );
     snprintf( runtime_program, sizeof(runtime_program), "%s", target );
+    runtime_windowed_mode = 0;
+    runtime_handoff_mode = 0;
+    runtime_handoff_hops = 0;
+    if (!runtime_components_run)
+    {
+        char hops_line[32];
+
+        if (read_bool_file( RUN_NEXT_WINDOWED )) runtime_windowed_mode = 1;
+        remove( RUN_NEXT_WINDOWED );
+        if (read_bool_file( HANDOFF_MODE_FILE )) runtime_handoff_mode = 1;
+        remove( HANDOFF_MODE_FILE );
+        if (read_first_line( HANDOFF_HOPS_FILE, hops_line, sizeof(hops_line) ))
+            runtime_handoff_hops = atoi( hops_line );
+        remove( HANDOFF_HOPS_FILE );
+        if (is_windows_tool_path( target )) runtime_windowed_mode = 1;
+        if (is_installer_or_shell_name( target )) runtime_handoff_mode = 1;
+    }
+    log_line( "[MODE] windowed=%d handoff=%d hops=%d", runtime_windowed_mode, runtime_handoff_mode, runtime_handoff_hops );
 
     /* From here a thread may be asked to end; this one comes back here. */
     if (setjmp( quit_jump )) return return_to_launcher();
@@ -4144,7 +4450,7 @@ int main( int argc, char **argv )
         struct launcher_kv kv;
         char settings_path[520];
 
-        runtime_d3d = LAUNCHER_D3D_DXVK;
+        runtime_d3d = (runtime_windowed_mode || is_windows_tool_path( target )) ? LAUNCHER_D3D_WINE : LAUNCHER_D3D_DXVK;
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
 #ifdef WINE_NX_FEX
