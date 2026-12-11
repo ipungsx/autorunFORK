@@ -19,7 +19,7 @@ if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
 fi
 
-for tool in git cmake ninja python3 llvm-readobj llvm-strip \
+for tool in git cmake ninja python3 llvm-readobj llvm-objdump llvm-strip \
     arm64ec-w64-mingw32-clang arm64ec-w64-mingw32-clang++ \
     aarch64-w64-mingw32-clang aarch64-w64-mingw32-clang++; do
     command -v "$tool" >/dev/null || { echo "Missing $tool; set WINE_NX_LLVM_MINGW." >&2; exit 1; }
@@ -84,6 +84,14 @@ build_module "$wow64_build" aarch64-w64-mingw32 wow64fex
 mkdir -p "$out_dir"
 llvm-strip --strip-debug -o "$out_dir/libarm64ecfex.dll" "$build/Bin/libarm64ecfex.dll"
 llvm-strip --strip-debug -o "$out_dir/libwow64fex.dll" "$wow64_build/Bin/libwow64fex.dll"
+
+# Horizon OS traps EL0 reads of CNTVCT_EL0 / CNTVCTSS_EL0 with STATUS_ILLEGAL_INSTRUCTION.
+for dll in "$out_dir/libarm64ecfex.dll" "$out_dir/libwow64fex.dll"; do
+    if llvm-objdump -d "$dll" | grep -iE 'CNTVCT(SS)?_EL0'; then
+        echo "ERROR: Horizon-trapped CNTVCT_EL0 instruction found in $dll" >&2
+        exit 1
+    fi
+done
 
 ntdll="$autorun/horizon-dlls/switch/wine/drive_c/windows/system32/ntdll.dll"
 wow64="$autorun/horizon-dlls/switch/wine/drive_c/windows/system32/wow64.dll"
