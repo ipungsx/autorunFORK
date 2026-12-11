@@ -96,6 +96,11 @@ if [ "$dlls" = 1 ]; then
     python3 "$root/horizon-dlls/tools/build-dlls.py" --jobs "$jobs"
 fi
 
+if [ "$x86" = 0 ]; then
+    step "Building FEX-2612 CPU modules (ARM64EC + WoW64)"
+    sh "$hw/tools/build-fex-dlls.sh"
+fi
+
 step "Packaging"
 if [ "$x86" = 1 ]; then
     python3 "$hw/tools/package-autorun.py" --x86

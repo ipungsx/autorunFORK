@@ -4593,9 +4593,53 @@ int main( int argc, char **argv )
     if (runtime_fex)
     {
 #ifdef WINE_NX_FEX
-        const char *cpu_module = target_machine == IMAGE_FILE_MACHINE_AMD64 ?
-                                 WINE_SYSTEM_DIR "/libarm64ecfex.dll" :
-                                 WINE_SYSTEM_DIR "/libwow64fex.dll";
+        const char *fex_name = target_machine == IMAGE_FILE_MACHINE_AMD64 ?
+                               "libarm64ecfex.dll" : "libwow64fex.dll";
+        char bundled_fex[512], cpu_module[512];
+
+        snprintf( bundled_fex, sizeof(bundled_fex), "%s/fex/%s", RUNTIME_DIR, fex_name );
+        snprintf( cpu_module, sizeof(cpu_module), "%s/%s", WINE_SYSTEM_DIR, fex_name );
+        if ((target_machine == IMAGE_FILE_MACHINE_AMD64 || target_machine == IMAGE_FILE_MACHINE_I386) &&
+            !access( bundled_fex, R_OK ))
+        {
+            struct stat st_src, st_dst;
+            int need_copy = stat( cpu_module, &st_dst ) != 0;
+
+            if (!need_copy && !stat( bundled_fex, &st_src ) && st_src.st_size != st_dst.st_size)
+                need_copy = 1;
+            if (!need_copy)
+            {
+                FILE *fa = fopen( bundled_fex, "rb" ), *fb = fopen( cpu_module, "rb" );
+                if (fa && fb)
+                {
+                    unsigned char ba[4096], bb[4096];
+                    size_t na, nb;
+                    while ((na = fread( ba, 1, sizeof(ba), fa )) > 0)
+                    {
+                        nb = fread( bb, 1, na, fb );
+                        if (nb != na || memcmp( ba, bb, na ) != 0) { need_copy = 1; break; }
+                    }
+                }
+                if (fa) fclose( fa );
+                if (fb) fclose( fb );
+            }
+            if (need_copy)
+            {
+                FILE *in = fopen( bundled_fex, "rb" ), *out = fopen( cpu_module, "wb" );
+                if (in && out)
+                {
+                    unsigned char *buf = malloc( 65536 );
+                    size_t n;
+                    int ok = buf != NULL;
+                    while (ok && (n = fread( buf, 1, 65536, in )) > 0)
+                        if (fwrite( buf, 1, n, out ) != n) ok = 0;
+                    free( buf );
+                    log_line( ok ? "[FEX] synced bundled FEX-2612 %s" : "[FEX] failed to sync %s", fex_name );
+                }
+                if (in) fclose( in );
+                if (out) fclose( out );
+            }
+        }
 
         if ((target_machine != IMAGE_FILE_MACHINE_AMD64 && target_machine != IMAGE_FILE_MACHINE_I386) ||
             access( cpu_module, R_OK ))
@@ -4615,7 +4659,7 @@ int main( int argc, char **argv )
 #endif
     }
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
-                         runtime_fex ? "FEX-2609" : "Box64" );
+                         runtime_fex ? "FEX-2612" : "Box64" );
 #ifdef WINE_NX_AMD64
     if (target_machine == IMAGE_FILE_MACHINE_AMD64)
     {

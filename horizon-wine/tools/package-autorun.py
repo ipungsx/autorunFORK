@@ -269,6 +269,13 @@ if args.x86:
 else:
     assert args.amd64.is_file(), f'{args.amd64} is missing; run build-amd64-components.sh, or pass --x86'
     print(f'AMD64 runtime build {merge_amd64(args.amd64, stage_root)} merged')
+    fex_dir = horizon_wine / 'build-fex-2612'
+    if (fex_dir / 'libarm64ecfex.dll').is_file() and (fex_dir / 'libwow64fex.dll').is_file():
+        fex_stage = stage / 'fex'
+        fex_stage.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fex_dir / 'libarm64ecfex.dll', fex_stage / 'libarm64ecfex.dll')
+        shutil.copy2(fex_dir / 'libwow64fex.dll', fex_stage / 'libwow64fex.dll')
+        print('Bundled FEX-2612 CPU modules staged into switch/wine/fex/')
 subprocess.run([sys.executable, str(tools / 'verify-package.py'), str(stage), '--dlls', str(args.dlls)],
                check=True)
 
