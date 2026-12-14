@@ -1131,7 +1131,37 @@ index 476f972..016c7f2 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -913,7 +916,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -819,6 +822,7 @@ NTSTATUS ProcessInit() {
+   return STATUS_SUCCESS;
+ }
+ 
++#ifndef FEX_HORIZON
+ static void SuspendAllThreads() {
+   // Pulse suspending with lock to ensure threads exit.
+   const auto CurrentThread = GetCurrentThreadId();
+@@ -860,8 +864,13 @@ static void SuspendAllThreads() {
+     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+   }
+ }
++#endif
+ 
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++#ifdef FEX_HORIZON
++  // Horizon cooperatively parks all threads in wine_nx_leave_process(); suspending here deadlocks NtGetContextThread.
++  return;
++#else
+   if (After == false) {
+     // Someone called `NtTerminateProcess`. It is FEX's responsibility to spin down the threads in this moment.
+     // After we return from this, WINE will start indiscriminately killing threads with SIGQUIT.
+@@ -870,6 +879,7 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+     // We need WINE patches to capture this properly.
+     SuspendAllThreads();
+   }
++#endif
+ }
+ 
+ class ScopedCallbackDisable {
+@@ -913,7 +923,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
      }
  
      std::scoped_lock Lock(ThreadCreationMutex);
@@ -1141,7 +1171,7 @@ index 476f972..016c7f2 100644
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
-@@ -1184,6 +1188,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1184,6 +1195,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
@@ -1159,7 +1189,7 @@ index 476f972..016c7f2 100644
  
    // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
    // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
-@@ -1233,6 +1248,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1233,6 +1255,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  }
  
  NTSTATUS ThreadInit() {
@@ -1169,7 +1199,7 @@ index 476f972..016c7f2 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
-@@ -1320,14 +1338,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1320,14 +1345,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1930,7 +1960,34 @@ index c0a35ae..4a6060b 100644
  
    FEX::Windows::SetupEnvironmentVariableValues(NtDll);
  
-@@ -751,6 +759,9 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+@@ -698,6 +706,7 @@ void BTCpuProcessInit() {
+   }
+ }
+ 
++#ifndef FEX_HORIZON
+ static void SuspendAllThreads() {
+   // Pulse suspending with lock to ensure threads exit.
+ 
+@@ -740,8 +749,13 @@ static void SuspendAllThreads() {
+     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+   }
+ }
++#endif
+ 
+ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
++#ifdef FEX_HORIZON
++  // Horizon cooperatively parks all threads in wine_nx_leave_process(); suspending here deadlocks NtGetContextThread.
++  return;
++#else
+   if (After == false) {
+     // Someone called `NtTerminateProcess`. It is FEX's responsibility to spin down the threads in this moment.
+     // After we return from this, WINE will start indiscriminately killing threads with SIGQUIT.
+@@ -746,10 +760,14 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+     // We need WINE patches to capture this properly.
+     SuspendAllThreads();
+   }
++#endif
+ }
  
  void BTCpuThreadInit() {
    static constexpr size_t DefaultWow64CS {4};
@@ -1940,7 +1997,7 @@ index c0a35ae..4a6060b 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    auto* Thread = CTX->CreateThread();
-@@ -807,10 +818,15 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -807,10 +825,15 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1958,7 +2015,7 @@ index c0a35ae..4a6060b 100644
    }
  
    auto [Err, TLS] = GetThreadTLS(*ThreadDup);
-@@ -823,6 +839,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -823,6 +846,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      auto it = Threads.find(ThreadTID);
      if (it == Threads.end()) {
        // Thread already terminated
@@ -1966,7 +2023,7 @@ index c0a35ae..4a6060b 100644
        return;
      }
  
-@@ -841,6 +858,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -841,6 +865,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
  
    FEX::Windows::CallRetStack::DestroyThread(ThreadState);
    CTX->DestroyThread(ThreadState);

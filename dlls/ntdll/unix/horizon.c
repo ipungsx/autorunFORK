@@ -11868,6 +11868,15 @@ static void horizon_server_set_suspend_doorbell_locked( struct horizon_server_ob
     if (!teb || !(area = teb->ChpeV2CpuAreaInfo) || !area->SuspendDoorbell) return;
     __atomic_store_n( area->SuspendDoorbell, value, __ATOMIC_RELEASE );
 }
+
+void horizon_set_thread_suspend_doorbell( void *teb_ptr, int value )
+{
+    TEB *teb = teb_ptr;
+    CHPE_V2_CPU_AREA_INFO *area;
+
+    if (!teb || !(area = teb->ChpeV2CpuAreaInfo) || !area->SuspendDoorbell) return;
+    __atomic_store_n( area->SuspendDoorbell, value, __ATOMIC_RELEASE );
+}
 #endif
 
 /* A client thread and its connection thread take turns, so they share a core:
@@ -12068,14 +12077,17 @@ static int horizon_server_handle_get_thread_context( struct horizon_server_conne
         else if (!object->thread.started) status = HORIZON_STATUS_NOT_SUPPORTED;
         else
         {
+            unsigned int waited = 0;
+
             while (!object->thread_context_valid && object->thread.suspend &&
-                   !object->thread.terminated)
+                   !object->thread.terminated && waited < 100)
             {
                 horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
                 horizon_server_quit_check_locked();
+                waited++;
             }
             if (object->thread.terminated) status = HORIZON_STATUS_ACCESS_DENIED;
-            else if (!object->thread.suspend) status = HORIZON_STATUS_UNSUCCESSFUL;
+            else if (!object->thread.suspend || !object->thread_context_valid) status = HORIZON_STATUS_UNSUCCESSFUL;
             else for (i = 0; i < object->thread_context_count; i++)
             {
                 if (object->thread_contexts[i].machine != request->machine) continue;
@@ -12118,14 +12130,17 @@ static int horizon_server_handle_set_thread_context( struct horizon_server_conne
             else if (!object->thread.started) status = HORIZON_STATUS_NOT_SUPPORTED;
             else
             {
+                unsigned int waited = 0;
+
                 while (!object->thread_context_valid && object->thread.suspend &&
-                       !object->thread.terminated)
+                       !object->thread.terminated && waited < 100)
                 {
                     horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
                     horizon_server_quit_check_locked();
+                    waited++;
                 }
                 if (object->thread.terminated) status = HORIZON_STATUS_ACCESS_DENIED;
-                else if (!object->thread.suspend) status = HORIZON_STATUS_UNSUCCESSFUL;
+                else if (!object->thread.suspend || !object->thread_context_valid) status = HORIZON_STATUS_UNSUCCESSFUL;
                 else for (i = 0; i < count; i++)
                     for (j = 0; j < object->thread_context_count; j++)
                         if (contexts[i].machine == object->thread_contexts[j].machine)

@@ -328,6 +328,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
 
 unsigned int wine_nx_threads_wake( void )
 {
+    extern void horizon_set_thread_suspend_doorbell( void *teb_ptr, int value ) __attribute__((weak));
     Handle self = threadGetCurHandle();
     unsigned int i, woken = 0;
 
@@ -336,11 +337,29 @@ unsigned int wine_nx_threads_wake( void )
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
     {
         Handle handle = registry[i].handle;
+        uintptr_t teb = registry[i].teb;
 
         if (!handle || handle == self) continue;
+        if (registry[i].kind == 'w' && teb && &horizon_set_thread_suspend_doorbell)
+            horizon_set_thread_suspend_doorbell( (void *)teb, 1 );
         if (R_SUCCEEDED( svcCancelSynchronization( handle ) )) woken++;
     }
     return woken;
+}
+
+void wine_nx_threads_clear_doorbells( void )
+{
+    extern void horizon_set_thread_suspend_doorbell( void *teb_ptr, int value ) __attribute__((weak));
+    unsigned int i;
+
+    if (!&horizon_set_thread_suspend_doorbell) return;
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        uintptr_t teb = registry[i].teb;
+
+        if (registry[i].handle && registry[i].kind == 'w' && teb)
+            horizon_set_thread_suspend_doorbell( (void *)teb, 0 );
+    }
 }
 
 /* A thread says it has stopped where it can be ended, or has gone back to work. */

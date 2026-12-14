@@ -46,6 +46,8 @@ void wine_nx_thread_report( void );
 /* Interrupts every registered thread's wait but this one's, so each reaches its
  * next check; returns how many it interrupted. */
 unsigned int wine_nx_threads_wake( void );
+/* Clears any suspend doorbells set while trying to stop JIT threads. */
+void wine_nx_threads_clear_doorbells( void );
 /* Registered threads other than this one. */
 unsigned int wine_nx_threads_other( void );
 /* The same, without the runtime's presenter: the threads of the program itself. */
