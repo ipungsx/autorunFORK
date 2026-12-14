@@ -126,9 +126,6 @@ struct ui
         float start_x, start_y, last_y;
         Uint32 started;
     } touch;
-    int pointer_x, pointer_y;
-    int pointer_down, pointer_moved;
-    int pointer_rclick, pointer_rx, pointer_ry;
 
     SDL_Rect footer_hits[UI_FOOTER_HINTS];
     int footer_buttons[UI_FOOTER_HINTS];

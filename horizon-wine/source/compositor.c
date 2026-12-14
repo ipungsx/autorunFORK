@@ -50,7 +50,6 @@ static struct
     struct wine_nx_layer *layers;
     unsigned int stack_serial;
     int cursor_x, cursor_y, cursor_visible;
-    int desktop_backdrop;
     unsigned int frames;
 } comp =
 {
@@ -228,18 +227,6 @@ void wine_nx_compositor_cursor( int x, int y, int visible )
     pthread_mutex_unlock( &comp.lock );
 }
 
-void wine_nx_compositor_set_backdrop( int desktop_mode )
-{
-    desktop_mode = !!desktop_mode;
-    pthread_mutex_lock( &comp.lock );
-    if (comp.desktop_backdrop != desktop_mode)
-    {
-        comp.desktop_backdrop = desktop_mode;
-        request_frame();
-    }
-    pthread_mutex_unlock( &comp.lock );
-}
-
 /* Ends the presenter and waits for it, so nothing of it is left running. The
  * wait is a join, which is also what gives its stack back to the heap: libnx
  * has no pthread_detach, and the loader cannot reset a heap that still lends
@@ -341,7 +328,7 @@ static void *presenter_thread( void *arg )
     struct wine_nx_layer *keyboard = NULL;
     unsigned int keyboard_generation = 0;
     struct wine_nx_osk_frame osk;
-    int capacity = 0, attached, attach_failed = 0, count, cursor_x, cursor_y, cursor_visible, desktop_backdrop, i, j;
+    int capacity = 0, attached, attach_failed = 0, count, cursor_x, cursor_y, cursor_visible, i, j;
     char error[256] = "";
 
     (void)arg;
@@ -497,7 +484,6 @@ static void *presenter_thread( void *arg )
         cursor_x = comp.cursor_x;
         cursor_y = comp.cursor_y;
         cursor_visible = comp.cursor_visible;
-        desktop_backdrop = comp.desktop_backdrop;
         pthread_mutex_unlock( &comp.lock );
 
         /* Only this thread frees layers, so drawn stays valid; a layer destroyed
@@ -510,7 +496,6 @@ static void *presenter_thread( void *arg )
             free( layer );
         }
         for (j = 0; j < count; j++) upload_layer( &gl, drawn[j] );
-        gl.desktop_backdrop = desktop_backdrop;
         compositor_gl_draw( &gl, quads, count, cursor_x, cursor_y, cursor_visible );
         backend->swap();
 
