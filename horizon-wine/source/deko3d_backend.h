@@ -11,9 +11,13 @@ struct deko3d_backend_state
 {
     int initialized;
     int native_device_ready;
+    int swapchain_ready;
+    uint32_t swapchain_width;
+    uint32_t swapchain_height;
     char cache_dir[768];
     unsigned int cache_hits;
     unsigned int cache_misses;
+    unsigned int frames_presented;
 };
 
 int deko3d_backend_available( void );
@@ -22,6 +26,15 @@ void deko3d_backend_shutdown( void );
 const struct deko3d_backend_state *deko3d_backend_status( void );
 
 int deko3d_backend_payload_ready( const char *runtime_dir, unsigned short machine );
+
+int deko3d_backend_create_swapchain( uint32_t width, uint32_t height );
+void deko3d_backend_destroy_swapchain( void );
+int deko3d_backend_begin_frame( void );
+void deko3d_backend_clear( uint32_t flags, uint32_t color_argb, float z, uint32_t stencil );
+void deko3d_backend_set_viewport( float x, float y, float w, float h, float min_z, float max_z );
+void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count );
+void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint32_t start_index, uint32_t prim_count );
+int deko3d_backend_present( void );
 
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size );
 int deko3d_dksh_valid( const void *data, size_t size );

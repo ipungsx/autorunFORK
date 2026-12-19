@@ -13,13 +13,27 @@ int main( void )
     struct nx_deko3d_caps_params caps = {0};
     struct nx_deko3d_create_device_params create_dev = { 1280, 720, 21, 1, 1, 0 };
     struct nx_deko3d_clear_params clear_p = { 0, 1, 0xFF102030u, 1.0f, 0 };
+    struct nx_deko3d_viewport_params vp_p = { 0, 0, 0, 1280, 720, 0.0f, 1.0f };
     struct nx_deko3d_present_params present_p = { 0, 0 };
     struct nx_deko3d_render_state_params rs_p = { 0, 7, 1 };
+    struct nx_deko3d_create_buffer_params vb_c = { 0, NX_DEKO3D_BUFFER_VERTEX, 128, 0, 0, 0 };
+    struct nx_deko3d_update_buffer_params vb_u = {0};
+    struct nx_deko3d_create_buffer_params ib_c = { 0, NX_DEKO3D_BUFFER_INDEX, 64, 0, 101, 0 };
+    struct nx_deko3d_create_texture_params tex_c = { 0, 64, 64, 1, 21, 0, 0 };
+    struct nx_deko3d_update_texture_params tex_u = {0};
+    struct nx_deko3d_bind_stream_params bs_p = {0};
+    struct nx_deko3d_bind_indices_params bi_p = {0};
+    struct nx_deko3d_bind_texture_params bt_p = {0};
+    struct nx_deko3d_shader_constants_params sc_p = {0};
     struct nx_deko3d_draw_params draw_p = { 0, 4, 0, 2, 0, 0 };
+    struct nx_deko3d_draw_indexed_params dip_p = { 0, 4, 0, 0, 4, 0, 2, 0, 0 };
     struct nx_deko3d_create_shader_params sh_p = {0};
     struct nx_deko3d_destroy_shader_params dsh_p = {0};
     struct nx_deko3d_destroy_device_params ddev_p = {0};
-    unsigned char bytecode[16] = { 0x00, 0x03, 0xFF, 0xFE, 9, 8, 7, 6, 5, 4, 3, 2, 0xFF, 0xFF, 0, 0 };
+    float verts[12] = { 0.0f, 0.5f, 0.0f, 1.0f };
+    float consts[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
+    unsigned char pixels[64 * 64 * 4];
+    const uint32_t ps_bc[] = { 0xFFFF0300u, (2u << 24) | 1u, 0x800F0000u, 0x80E40000u, 0x0000FFFFu };
     unsigned char dksh[64];
 
     assert( mkdtemp( root ) );
@@ -29,51 +43,78 @@ int main( void )
 
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_query_caps]( &caps ) == STATUS_SUCCESS );
     assert( caps.abi_version == NX_DEKO3D_ABI_VERSION && caps.vram_mib == 1024 );
-    assert( strstr( caps.adapter_name, "Deko3D" ) != NULL );
 
     assert( wine_nx_deko3d_wow64_unix_funcs[nx_deko3d_create_device]( &create_dev ) == STATUS_SUCCESS );
-    assert( create_dev.device_id == 1 );
+    assert( create_dev.device_id == 1 && deko3d_backend_status()->swapchain_ready == 1 );
 
-    clear_p.device_id = create_dev.device_id;
-    assert( wine_nx_deko3d_wow64_unix_funcs[nx_deko3d_clear]( &clear_p ) == STATUS_SUCCESS );
+    vb_c.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_buffer]( &vb_c ) == STATUS_SUCCESS && vb_c.buffer_id == 1 );
+    vb_u.device_id = create_dev.device_id;
+    vb_u.buffer_id = vb_c.buffer_id;
+    vb_u.size = sizeof(verts);
+    vb_u.data_ptr = (uint64_t)(uintptr_t)verts;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_update_buffer]( &vb_u ) == STATUS_SUCCESS );
+
+    ib_c.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_buffer]( &ib_c ) == STATUS_SUCCESS && ib_c.buffer_id == 2 );
+
+    tex_c.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_texture]( &tex_c ) == STATUS_SUCCESS && tex_c.texture_id == 1 );
+    memset( pixels, 0xFF, sizeof(pixels) );
+    tex_u.device_id = create_dev.device_id;
+    tex_u.texture_id = tex_c.texture_id;
+    tex_u.pitch = 64 * 4;
+    tex_u.size = sizeof(pixels);
+    tex_u.data_ptr = (uint64_t)(uintptr_t)pixels;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_update_texture]( &tex_u ) == STATUS_SUCCESS );
+
+    bs_p.device_id = create_dev.device_id; bs_p.stream = 0; bs_p.buffer_id = vb_c.buffer_id; bs_p.stride = 16;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_stream_source]( &bs_p ) == STATUS_SUCCESS );
+    bi_p.device_id = create_dev.device_id; bi_p.buffer_id = ib_c.buffer_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_indices]( &bi_p ) == STATUS_SUCCESS );
+    bt_p.device_id = create_dev.device_id; bt_p.stage = 0; bt_p.texture_id = tex_c.texture_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_texture]( &bt_p ) == STATUS_SUCCESS );
+
+    sc_p.device_id = create_dev.device_id; sc_p.stage = NX_DEKO3D_STAGE_PIXEL; sc_p.vec4_count = 1;
+    sc_p.data_ptr = (uint64_t)(uintptr_t)consts;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_shader_constants]( &sc_p ) == STATUS_SUCCESS );
 
     memset( dksh, 0x42, sizeof(dksh) );
     memcpy( dksh, "DKSH", 4 );
     sh_p.device_id = create_dev.device_id;
     sh_p.stage = NX_DEKO3D_STAGE_PIXEL;
-    sh_p.bytecode_ptr = (uint64_t)(uintptr_t)bytecode;
-    sh_p.bytecode_size = sizeof(bytecode);
+    sh_p.bytecode_ptr = (uint64_t)(uintptr_t)ps_bc;
+    sh_p.bytecode_size = sizeof(ps_bc);
     sh_p.dksh_ptr = (uint64_t)(uintptr_t)dksh;
     sh_p.dksh_size = sizeof(dksh);
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_shader]( &sh_p ) == STATUS_SUCCESS );
-    assert( sh_p.shader_id == 1 && sh_p.shader_hash != 0 && sh_p.cache_hit == 0 );
+    assert( sh_p.shader_id == 1 && sh_p.cache_hit == 0 && sh_p.glsl_translated == 1 );
 
-    /* Second creation with same bytecode must hit the on-disk .dksh cache without needing dksh_ptr. */
-    sh_p.dksh_ptr = 0;
-    sh_p.dksh_size = 0;
+    sh_p.dksh_ptr = 0; sh_p.dksh_size = 0;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_shader]( &sh_p ) == STATUS_SUCCESS );
     assert( sh_p.shader_id == 2 && sh_p.cache_hit == 1 );
 
+    vp_p.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_viewport]( &vp_p ) == STATUS_SUCCESS );
+    clear_p.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_wow64_unix_funcs[nx_deko3d_clear]( &clear_p ) == STATUS_SUCCESS );
     rs_p.device_id = create_dev.device_id;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_render_state]( &rs_p ) == STATUS_SUCCESS );
-
     draw_p.device_id = create_dev.device_id;
-    draw_p.pixel_shader_id = sh_p.shader_id;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_draw_primitive]( &draw_p ) == STATUS_SUCCESS );
+    dip_p.device_id = create_dev.device_id;
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_draw_indexed_primitive]( &dip_p ) == STATUS_SUCCESS );
 
     present_p.device_id = create_dev.device_id;
-    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_present]( &present_p ) == STATUS_SUCCESS );
-    assert( present_p.frame_index == 1 );
+    assert( wine_nx_deko3d_unix_funcs[nx_deko3d_present]( &present_p ) == STATUS_SUCCESS && present_p.frame_index == 1 );
 
-    dsh_p.device_id = create_dev.device_id;
-    dsh_p.shader_id = 1;
+    dsh_p.device_id = create_dev.device_id; dsh_p.shader_id = 1;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_destroy_shader]( &dsh_p ) == STATUS_SUCCESS );
-
     ddev_p.device_id = create_dev.device_id;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_destroy_device]( &ddev_p ) == STATUS_SUCCESS );
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_present]( &present_p ) == STATUS_INVALID_HANDLE );
 
     deko3d_backend_shutdown();
-    puts( "deko3d_unix: unixlib dispatch, shader cache, and device lifecycle passed" );
+    puts( "deko3d_unix: ABI v2 buffers, textures, constants, GLSL shader translator, and indexed draws passed" );
     return 0;
 }

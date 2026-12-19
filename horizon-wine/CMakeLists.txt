@@ -998,7 +998,7 @@ set_property(SOURCE source/launcher_update.c APPEND PROPERTY COMPILE_DEFINITIONS
 set_property(SOURCE source/launcher.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_HAS_EMBEDDED_LOGO)
 find_library(SWITCH_DEKO3D deko3d HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_path(SWITCH_DEKO3D_INCLUDE deko3d.h HINTS "$ENV{DEVKITPRO}/portlibs/switch/include")
-target_sources(wine-nx-runtime PRIVATE source/deko3d_backend.c)
+target_sources(wine-nx-runtime PRIVATE source/deko3d_backend.c source/deko3d_shader.c)
 if(SWITCH_DEKO3D AND SWITCH_DEKO3D_INCLUDE)
     message(STATUS "Deko3D: ${SWITCH_DEKO3D}")
     set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY INCLUDE_DIRECTORIES "${SWITCH_DEKO3D_INCLUDE}")

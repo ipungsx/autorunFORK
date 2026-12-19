@@ -11,11 +11,19 @@
 #include "wine/unixlib.h"
 
 #include "deko3d_backend.h"
+#include "deko3d_shader.h"
 #include "deko3d_unixlib.h"
 
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
+
+struct deko3d_stream_binding
+{
+    uint32_t buffer_id;
+    uint32_t offset;
+    uint32_t stride;
+};
 
 struct deko3d_device_slot
 {
@@ -28,6 +36,11 @@ struct deko3d_device_slot
     uint32_t frame_index;
     uint32_t draw_calls;
     uint32_t render_states[256];
+    struct deko3d_stream_binding streams[NX_DEKO3D_MAX_STREAMS];
+    uint32_t index_buffer_id;
+    uint32_t bound_textures[NX_DEKO3D_MAX_SAMPLERS];
+    float vs_constants[256 * 4];
+    float ps_constants[256 * 4];
 };
 
 struct deko3d_shader_slot
@@ -38,11 +51,38 @@ struct deko3d_shader_slot
     uint64_t hash;
     void *dksh_data;
     size_t dksh_size;
+    char *glsl_source;
+};
+
+struct deko3d_buffer_slot
+{
+    int in_use;
+    uint32_t device_id;
+    uint32_t kind;
+    uint32_t size;
+    uint32_t usage;
+    uint32_t format;
+    void *data;
+};
+
+struct deko3d_texture_slot
+{
+    int in_use;
+    uint32_t device_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t levels;
+    uint32_t format;
+    uint32_t usage;
+    void *level0_data;
+    size_t level0_size;
 };
 
 static pthread_mutex_t deko3d_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct deko3d_device_slot device_slots[NX_DEKO3D_MAX_DEVICES];
 static struct deko3d_shader_slot shader_slots[NX_DEKO3D_MAX_SHADERS];
+static struct deko3d_buffer_slot buffer_slots[NX_DEKO3D_MAX_BUFFERS];
+static struct deko3d_texture_slot texture_slots[NX_DEKO3D_MAX_TEXTURES];
 
 static const char *current_cache_root( void )
 {
@@ -56,6 +96,13 @@ static const char *current_cache_root( void )
     memcpy( root, state->cache_dir, (size_t)(suffix - state->cache_dir) );
     root[suffix - state->cache_dir] = 0;
     return root;
+}
+
+static struct deko3d_device_slot *get_device_locked( uint32_t device_id )
+{
+    if (!device_id || device_id > NX_DEKO3D_MAX_DEVICES) return NULL;
+    if (!device_slots[device_id - 1].in_use) return NULL;
+    return &device_slots[device_id - 1];
 }
 
 static NTSTATUS nx_deko3d_query_caps_unix( void *args )
@@ -97,6 +144,7 @@ static NTSTATUS nx_deko3d_create_device_unix( void *args )
             device_slots[i].format = params->format;
             device_slots[i].windowed = params->windowed;
             device_slots[i].vsync = params->vsync;
+            deko3d_backend_create_swapchain( device_slots[i].width, device_slots[i].height );
             params->device_id = i + 1;
             pthread_mutex_unlock( &deko3d_mutex );
             return STATUS_SUCCESS;
@@ -109,25 +157,37 @@ static NTSTATUS nx_deko3d_create_device_unix( void *args )
 static NTSTATUS nx_deko3d_destroy_device_unix( void *args )
 {
     struct nx_deko3d_destroy_device_params *params = args;
+    struct deko3d_device_slot *slot;
     uint32_t i;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES)
-        return STATUS_INVALID_HANDLE;
+    if (!params) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &deko3d_mutex );
-    if (!device_slots[params->device_id - 1].in_use)
+    if (!(slot = get_device_locked( params->device_id )))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
     for (i = 0; i < NX_DEKO3D_MAX_SHADERS; i++)
-    {
         if (shader_slots[i].in_use && shader_slots[i].device_id == params->device_id)
         {
             free( shader_slots[i].dksh_data );
+            free( shader_slots[i].glsl_source );
             memset( &shader_slots[i], 0, sizeof(shader_slots[i]) );
         }
-    }
-    memset( &device_slots[params->device_id - 1], 0, sizeof(device_slots[0]) );
+    for (i = 0; i < NX_DEKO3D_MAX_BUFFERS; i++)
+        if (buffer_slots[i].in_use && buffer_slots[i].device_id == params->device_id)
+        {
+            free( buffer_slots[i].data );
+            memset( &buffer_slots[i], 0, sizeof(buffer_slots[i]) );
+        }
+    for (i = 0; i < NX_DEKO3D_MAX_TEXTURES; i++)
+        if (texture_slots[i].in_use && texture_slots[i].device_id == params->device_id)
+        {
+            free( texture_slots[i].level0_data );
+            memset( &texture_slots[i], 0, sizeof(texture_slots[i]) );
+        }
+    deko3d_backend_destroy_swapchain();
+    memset( slot, 0, sizeof(*slot) );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -136,14 +196,14 @@ static NTSTATUS nx_deko3d_clear_unix( void *args )
 {
     struct nx_deko3d_clear_params *params = args;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES)
-        return STATUS_INVALID_HANDLE;
+    if (!params) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &deko3d_mutex );
-    if (!device_slots[params->device_id - 1].in_use)
+    if (!get_device_locked( params->device_id ))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
+    deko3d_backend_clear( params->flags, params->color_argb, params->z, params->stencil );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -153,15 +213,14 @@ static NTSTATUS nx_deko3d_present_unix( void *args )
     struct nx_deko3d_present_params *params = args;
     struct deko3d_device_slot *slot;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES)
-        return STATUS_INVALID_HANDLE;
+    if (!params) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &deko3d_mutex );
-    slot = &device_slots[params->device_id - 1];
-    if (!slot->in_use)
+    if (!(slot = get_device_locked( params->device_id )))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
+    deko3d_backend_present();
     slot->frame_index++;
     slot->draw_calls = 0;
     params->frame_index = slot->frame_index;
@@ -177,10 +236,10 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
     uint64_t hash;
     void *cached = NULL;
     size_t cached_size = 0;
+    char *glsl = NULL;
     uint32_t i;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES ||
-        !params->bytecode_ptr || !params->bytecode_size)
+    if (!params || !params->bytecode_ptr || !params->bytecode_size)
         return STATUS_INVALID_PARAMETER;
 
     bytecode = (const void *)(uintptr_t)params->bytecode_ptr;
@@ -188,10 +247,11 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
     hash = deko3d_shader_hash( bytecode, params->bytecode_size );
     params->shader_hash = hash;
     params->cache_hit = 0;
+    params->glsl_translated = 0;
     params->shader_id = 0;
 
     pthread_mutex_lock( &deko3d_mutex );
-    if (!device_slots[params->device_id - 1].in_use)
+    if (!get_device_locked( params->device_id ))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
@@ -201,14 +261,31 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
     {
         params->cache_hit = 1;
     }
-    else if (dksh_in && params->dksh_size && deko3d_dksh_valid( dksh_in, params->dksh_size ))
+    else
     {
-        cached = malloc( params->dksh_size );
-        if (cached)
+        if (dksh_in && params->dksh_size && deko3d_dksh_valid( dksh_in, params->dksh_size ))
         {
-            memcpy( cached, dksh_in, params->dksh_size );
-            cached_size = params->dksh_size;
-            if (root) deko3d_shader_cache_store( root, hash, cached, cached_size );
+            cached = malloc( params->dksh_size );
+            if (cached)
+            {
+                memcpy( cached, dksh_in, params->dksh_size );
+                cached_size = params->dksh_size;
+                if (root) deko3d_shader_cache_store( root, hash, cached, cached_size );
+            }
+        }
+        if (params->bytecode_size >= 8 && (params->bytecode_size & 3u) == 0)
+        {
+            char *tmp = malloc( 32768 );
+            if (tmp)
+            {
+                if (deko3d_translate_d3d9_to_glsl( (const uint32_t *)bytecode,
+                                                   params->bytecode_size / 4u, tmp, 32768, NULL ))
+                {
+                    glsl = tmp;
+                    params->glsl_translated = 1;
+                }
+                else free( tmp );
+            }
         }
     }
 
@@ -222,12 +299,14 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
             shader_slots[i].hash = hash;
             shader_slots[i].dksh_data = cached;
             shader_slots[i].dksh_size = cached_size;
+            shader_slots[i].glsl_source = glsl;
             params->shader_id = i + 1;
             pthread_mutex_unlock( &deko3d_mutex );
             return STATUS_SUCCESS;
         }
     }
     free( cached );
+    free( glsl );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_INSUFFICIENT_RESOURCES;
 }
@@ -247,6 +326,7 @@ static NTSTATUS nx_deko3d_destroy_shader_unix( void *args )
         return STATUS_INVALID_HANDLE;
     }
     free( slot->dksh_data );
+    free( slot->glsl_source );
     memset( slot, 0, sizeof(*slot) );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
@@ -257,11 +337,9 @@ static NTSTATUS nx_deko3d_set_render_state_unix( void *args )
     struct nx_deko3d_render_state_params *params = args;
     struct deko3d_device_slot *slot;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES)
-        return STATUS_INVALID_HANDLE;
+    if (!params) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &deko3d_mutex );
-    slot = &device_slots[params->device_id - 1];
-    if (!slot->in_use)
+    if (!(slot = get_device_locked( params->device_id )))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
@@ -271,20 +349,297 @@ static NTSTATUS nx_deko3d_set_render_state_unix( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS nx_deko3d_set_viewport_unix( void *args )
+{
+    struct nx_deko3d_viewport_params *params = args;
+
+    if (!params) return STATUS_INVALID_HANDLE;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    deko3d_backend_set_viewport( (float)params->x, (float)params->y,
+                                 (float)params->width, (float)params->height,
+                                 params->min_z, params->max_z );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_create_buffer_unix( void *args )
+{
+    struct nx_deko3d_create_buffer_params *params = args;
+    uint32_t i;
+
+    if (!params || !params->size || params->size > 64u * 1024u * 1024u)
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    for (i = 0; i < NX_DEKO3D_MAX_BUFFERS; i++)
+    {
+        if (!buffer_slots[i].in_use)
+        {
+            void *mem = calloc( 1, params->size );
+            if (!mem)
+            {
+                pthread_mutex_unlock( &deko3d_mutex );
+                return STATUS_NO_MEMORY;
+            }
+            buffer_slots[i].in_use = 1;
+            buffer_slots[i].device_id = params->device_id;
+            buffer_slots[i].kind = params->kind;
+            buffer_slots[i].size = params->size;
+            buffer_slots[i].usage = params->usage;
+            buffer_slots[i].format = params->format;
+            buffer_slots[i].data = mem;
+            params->buffer_id = i + 1;
+            pthread_mutex_unlock( &deko3d_mutex );
+            return STATUS_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static NTSTATUS nx_deko3d_update_buffer_unix( void *args )
+{
+    struct nx_deko3d_update_buffer_params *params = args;
+    struct deko3d_buffer_slot *buf;
+
+    if (!params || !params->buffer_id || params->buffer_id > NX_DEKO3D_MAX_BUFFERS || !params->data_ptr)
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    buf = &buffer_slots[params->buffer_id - 1];
+    if (!buf->in_use || buf->device_id != params->device_id ||
+        params->offset > buf->size || params->size > buf->size - params->offset)
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_PARAMETER;
+    }
+    memcpy( (unsigned char *)buf->data + params->offset, (const void *)(uintptr_t)params->data_ptr, params->size );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_destroy_buffer_unix( void *args )
+{
+    struct nx_deko3d_destroy_buffer_params *params = args;
+    struct deko3d_buffer_slot *buf;
+
+    if (!params || !params->buffer_id || params->buffer_id > NX_DEKO3D_MAX_BUFFERS)
+        return STATUS_INVALID_HANDLE;
+    pthread_mutex_lock( &deko3d_mutex );
+    buf = &buffer_slots[params->buffer_id - 1];
+    if (!buf->in_use || (params->device_id && buf->device_id != params->device_id))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    free( buf->data );
+    memset( buf, 0, sizeof(*buf) );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_create_texture_unix( void *args )
+{
+    struct nx_deko3d_create_texture_params *params = args;
+    uint32_t i;
+
+    if (!params || !params->width || !params->height || params->width > 8192 || params->height > 8192)
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    for (i = 0; i < NX_DEKO3D_MAX_TEXTURES; i++)
+    {
+        if (!texture_slots[i].in_use)
+        {
+            memset( &texture_slots[i], 0, sizeof(texture_slots[i]) );
+            texture_slots[i].in_use = 1;
+            texture_slots[i].device_id = params->device_id;
+            texture_slots[i].width = params->width;
+            texture_slots[i].height = params->height;
+            texture_slots[i].levels = params->levels ? params->levels : 1;
+            texture_slots[i].format = params->format;
+            texture_slots[i].usage = params->usage;
+            params->texture_id = i + 1;
+            pthread_mutex_unlock( &deko3d_mutex );
+            return STATUS_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static NTSTATUS nx_deko3d_update_texture_unix( void *args )
+{
+    struct nx_deko3d_update_texture_params *params = args;
+    struct deko3d_texture_slot *tex;
+
+    if (!params || !params->texture_id || params->texture_id > NX_DEKO3D_MAX_TEXTURES ||
+        !params->data_ptr || !params->size || params->size > 64u * 1024u * 1024u)
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    tex = &texture_slots[params->texture_id - 1];
+    if (!tex->in_use || tex->device_id != params->device_id)
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    if (params->level == 0)
+    {
+        void *copy = malloc( params->size );
+        if (!copy)
+        {
+            pthread_mutex_unlock( &deko3d_mutex );
+            return STATUS_NO_MEMORY;
+        }
+        memcpy( copy, (const void *)(uintptr_t)params->data_ptr, params->size );
+        free( tex->level0_data );
+        tex->level0_data = copy;
+        tex->level0_size = params->size;
+    }
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_destroy_texture_unix( void *args )
+{
+    struct nx_deko3d_destroy_texture_params *params = args;
+    struct deko3d_texture_slot *tex;
+
+    if (!params || !params->texture_id || params->texture_id > NX_DEKO3D_MAX_TEXTURES)
+        return STATUS_INVALID_HANDLE;
+    pthread_mutex_lock( &deko3d_mutex );
+    tex = &texture_slots[params->texture_id - 1];
+    if (!tex->in_use || (params->device_id && tex->device_id != params->device_id))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    free( tex->level0_data );
+    memset( tex, 0, sizeof(*tex) );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_set_stream_source_unix( void *args )
+{
+    struct nx_deko3d_bind_stream_params *params = args;
+    struct deko3d_device_slot *slot;
+
+    if (!params || params->stream >= NX_DEKO3D_MAX_STREAMS) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!(slot = get_device_locked( params->device_id )))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    slot->streams[params->stream].buffer_id = params->buffer_id;
+    slot->streams[params->stream].offset = params->offset;
+    slot->streams[params->stream].stride = params->stride;
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_set_indices_unix( void *args )
+{
+    struct nx_deko3d_bind_indices_params *params = args;
+    struct deko3d_device_slot *slot;
+
+    if (!params) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!(slot = get_device_locked( params->device_id )))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    slot->index_buffer_id = params->buffer_id;
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_set_texture_unix( void *args )
+{
+    struct nx_deko3d_bind_texture_params *params = args;
+    struct deko3d_device_slot *slot;
+
+    if (!params || params->stage >= NX_DEKO3D_MAX_SAMPLERS) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!(slot = get_device_locked( params->device_id )))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    slot->bound_textures[params->stage] = params->texture_id;
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_set_shader_constants_unix( void *args )
+{
+    struct nx_deko3d_shader_constants_params *params = args;
+    struct deko3d_device_slot *slot;
+    float *bank;
+
+    if (!params || !params->data_ptr || params->start_register >= 256 ||
+        params->vec4_count > 256 - params->start_register)
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!(slot = get_device_locked( params->device_id )))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    bank = params->stage == NX_DEKO3D_STAGE_PIXEL ? slot->ps_constants : slot->vs_constants;
+    memcpy( bank + params->start_register * 4u,
+            (const void *)(uintptr_t)params->data_ptr,
+            (size_t)params->vec4_count * 4u * sizeof(float) );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS nx_deko3d_draw_primitive_unix( void *args )
 {
     struct nx_deko3d_draw_params *params = args;
     struct deko3d_device_slot *slot;
 
-    if (!params || !params->device_id || params->device_id > NX_DEKO3D_MAX_DEVICES)
-        return STATUS_INVALID_HANDLE;
+    if (!params) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &deko3d_mutex );
-    slot = &device_slots[params->device_id - 1];
-    if (!slot->in_use)
+    if (!(slot = get_device_locked( params->device_id )))
     {
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
+    deko3d_backend_draw( params->prim_type, params->start_vertex, params->prim_count );
+    slot->draw_calls++;
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_draw_indexed_primitive_unix( void *args )
+{
+    struct nx_deko3d_draw_indexed_params *params = args;
+    struct deko3d_device_slot *slot;
+
+    if (!params) return STATUS_INVALID_HANDLE;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!(slot = get_device_locked( params->device_id )))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    deko3d_backend_draw_indexed( params->prim_type, params->base_vertex,
+                                 params->start_index, params->prim_count );
     slot->draw_calls++;
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
@@ -300,7 +655,19 @@ const unixlib_entry_t wine_nx_deko3d_wow64_unix_funcs[] =
     nx_deko3d_create_shader_unix,
     nx_deko3d_destroy_shader_unix,
     nx_deko3d_set_render_state_unix,
+    nx_deko3d_set_viewport_unix,
+    nx_deko3d_create_buffer_unix,
+    nx_deko3d_update_buffer_unix,
+    nx_deko3d_destroy_buffer_unix,
+    nx_deko3d_create_texture_unix,
+    nx_deko3d_update_texture_unix,
+    nx_deko3d_destroy_texture_unix,
+    nx_deko3d_set_stream_source_unix,
+    nx_deko3d_set_indices_unix,
+    nx_deko3d_set_texture_unix,
+    nx_deko3d_set_shader_constants_unix,
     nx_deko3d_draw_primitive_unix,
+    nx_deko3d_draw_indexed_primitive_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_wow64_unix_count = ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs);
@@ -315,7 +682,19 @@ const unixlib_entry_t wine_nx_deko3d_unix_funcs[] =
     nx_deko3d_create_shader_unix,
     nx_deko3d_destroy_shader_unix,
     nx_deko3d_set_render_state_unix,
+    nx_deko3d_set_viewport_unix,
+    nx_deko3d_create_buffer_unix,
+    nx_deko3d_update_buffer_unix,
+    nx_deko3d_destroy_buffer_unix,
+    nx_deko3d_create_texture_unix,
+    nx_deko3d_update_texture_unix,
+    nx_deko3d_destroy_texture_unix,
+    nx_deko3d_set_stream_source_unix,
+    nx_deko3d_set_indices_unix,
+    nx_deko3d_set_texture_unix,
+    nx_deko3d_set_shader_constants_unix,
     nx_deko3d_draw_primitive_unix,
+    nx_deko3d_draw_indexed_primitive_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_unix_count = ARRAY_SIZE(wine_nx_deko3d_unix_funcs);

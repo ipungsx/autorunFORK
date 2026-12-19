@@ -3,14 +3,24 @@
 
 #include <stdint.h>
 
-#define NX_DEKO3D_ABI_VERSION 1u
+#define NX_DEKO3D_ABI_VERSION 2u
 #define NX_DEKO3D_MAX_DEVICES 8u
 #define NX_DEKO3D_MAX_SHADERS 256u
+#define NX_DEKO3D_MAX_BUFFERS 512u
+#define NX_DEKO3D_MAX_TEXTURES 512u
+#define NX_DEKO3D_MAX_STREAMS 16u
+#define NX_DEKO3D_MAX_SAMPLERS 16u
 
 enum nx_deko3d_shader_stage
 {
     NX_DEKO3D_STAGE_VERTEX = 0,
     NX_DEKO3D_STAGE_PIXEL  = 1
+};
+
+enum nx_deko3d_buffer_kind
+{
+    NX_DEKO3D_BUFFER_VERTEX = 0,
+    NX_DEKO3D_BUFFER_INDEX  = 1
 };
 
 struct nx_deko3d_caps_params
@@ -67,6 +77,7 @@ struct nx_deko3d_create_shader_params
     uint64_t shader_hash;
     uint32_t shader_id;
     uint32_t cache_hit;
+    uint32_t glsl_translated;
 };
 
 struct nx_deko3d_destroy_shader_params
@@ -82,11 +93,118 @@ struct nx_deko3d_render_state_params
     uint32_t value;
 };
 
+struct nx_deko3d_viewport_params
+{
+    uint32_t device_id;
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+    float    min_z;
+    float    max_z;
+};
+
+struct nx_deko3d_create_buffer_params
+{
+    uint32_t device_id;
+    uint32_t kind;
+    uint32_t size;
+    uint32_t usage;
+    uint32_t format;
+    uint32_t buffer_id;
+};
+
+struct nx_deko3d_update_buffer_params
+{
+    uint32_t device_id;
+    uint32_t buffer_id;
+    uint32_t offset;
+    uint32_t size;
+    uint64_t data_ptr;
+};
+
+struct nx_deko3d_destroy_buffer_params
+{
+    uint32_t device_id;
+    uint32_t buffer_id;
+};
+
+struct nx_deko3d_create_texture_params
+{
+    uint32_t device_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t levels;
+    uint32_t format;
+    uint32_t usage;
+    uint32_t texture_id;
+};
+
+struct nx_deko3d_update_texture_params
+{
+    uint32_t device_id;
+    uint32_t texture_id;
+    uint32_t level;
+    uint32_t pitch;
+    uint32_t size;
+    uint64_t data_ptr;
+};
+
+struct nx_deko3d_destroy_texture_params
+{
+    uint32_t device_id;
+    uint32_t texture_id;
+};
+
+struct nx_deko3d_bind_stream_params
+{
+    uint32_t device_id;
+    uint32_t stream;
+    uint32_t buffer_id;
+    uint32_t offset;
+    uint32_t stride;
+};
+
+struct nx_deko3d_bind_indices_params
+{
+    uint32_t device_id;
+    uint32_t buffer_id;
+};
+
+struct nx_deko3d_bind_texture_params
+{
+    uint32_t device_id;
+    uint32_t stage;
+    uint32_t texture_id;
+};
+
+struct nx_deko3d_shader_constants_params
+{
+    uint32_t device_id;
+    uint32_t stage;
+    uint32_t start_register;
+    uint32_t vec4_count;
+    uint64_t data_ptr;
+};
+
 struct nx_deko3d_draw_params
 {
     uint32_t device_id;
     uint32_t prim_type;
     uint32_t start_vertex;
+    uint32_t prim_count;
+    uint32_t vertex_shader_id;
+    uint32_t pixel_shader_id;
+};
+
+struct nx_deko3d_draw_indexed_params
+{
+    uint32_t device_id;
+    uint32_t prim_type;
+    int32_t  base_vertex;
+    uint32_t min_vertex_index;
+    uint32_t num_vertices;
+    uint32_t start_index;
     uint32_t prim_count;
     uint32_t vertex_shader_id;
     uint32_t pixel_shader_id;
@@ -102,7 +220,19 @@ enum nx_deko3d_funcs
     nx_deko3d_create_shader,
     nx_deko3d_destroy_shader,
     nx_deko3d_set_render_state,
+    nx_deko3d_set_viewport,
+    nx_deko3d_create_buffer,
+    nx_deko3d_update_buffer,
+    nx_deko3d_destroy_buffer,
+    nx_deko3d_create_texture,
+    nx_deko3d_update_texture,
+    nx_deko3d_destroy_texture,
+    nx_deko3d_set_stream_source,
+    nx_deko3d_set_indices,
+    nx_deko3d_set_texture,
+    nx_deko3d_set_shader_constants,
     nx_deko3d_draw_primitive,
+    nx_deko3d_draw_indexed_primitive,
     nx_deko3d_funcs_count
 };
 

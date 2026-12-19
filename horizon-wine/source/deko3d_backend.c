@@ -8,17 +8,25 @@
 #include "launcher_settings.h"
 
 #ifdef WINE_NX_DEKO3D
+#include <switch.h>
 #include <deko3d.h>
 #endif
 
 static struct deko3d_backend_state backend_state;
 
 #ifdef WINE_NX_DEKO3D
+#define DEKO3D_FB_COUNT 2u
 static DkDevice deko_device;
 static DkQueue deko_queue;
 static DkMemBlock deko_code_mem;
 static DkMemBlock deko_data_mem;
+static DkMemBlock deko_cmd_mem;
+static DkMemBlock deko_fb_mem;
 static DkCmdBuf deko_cmdbuf;
+static DkImage deko_color_imgs[DEKO3D_FB_COUNT];
+static DkImage deko_depth_img;
+static DkSwapchain deko_swapchain;
+static int deko_frame_slot = -1;
 #endif
 
 static int make_directory( const char *path )
@@ -165,6 +173,209 @@ int deko3d_backend_payload_ready( const char *runtime_dir, unsigned short machin
     return !stat( path, &st ) && S_ISREG( st.st_mode );
 }
 
+#ifdef WINE_NX_DEKO3D
+static uint32_t align_up( uint32_t value, uint32_t align )
+{
+    return (value + align - 1u) & ~(align - 1u);
+}
+
+static DkPrimitive map_d3d9_primitive( uint32_t prim_type, uint32_t prim_count, uint32_t *vertex_count )
+{
+    switch (prim_type)
+    {
+    case 1: *vertex_count = prim_count; return DkPrimitive_Points;
+    case 2: *vertex_count = prim_count * 2u; return DkPrimitive_Lines;
+    case 3: *vertex_count = prim_count + 1u; return DkPrimitive_LineStrip;
+    case 5: *vertex_count = prim_count + 2u; return DkPrimitive_TriangleStrip;
+    case 6: *vertex_count = prim_count + 2u; return DkPrimitive_TriangleFan;
+    case 4:
+    default: *vertex_count = prim_count * 3u; return DkPrimitive_Triangles;
+    }
+}
+#endif
+
+int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
+{
+    if (!width) width = 1280;
+    if (!height) height = 720;
+    deko3d_backend_destroy_swapchain();
+    backend_state.swapchain_width = width;
+    backend_state.swapchain_height = height;
+
+#ifdef WINE_NX_DEKO3D
+    if (backend_state.native_device_ready)
+    {
+        DkImageLayoutMaker layout_maker;
+        DkImageLayout color_layout, depth_layout;
+        DkMemBlockMaker mem_maker;
+        DkSwapchainMaker sc_maker;
+        DkImage const *fb_ptrs[DEKO3D_FB_COUNT];
+        uint32_t color_size, depth_size, total_size, i;
+
+        dkImageLayoutMakerDefaults( &layout_maker, deko_device );
+        layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression;
+        layout_maker.format = DkImageFormat_RGBA8_Unorm;
+        layout_maker.dimensions[0] = width;
+        layout_maker.dimensions[1] = height;
+        dkImageLayoutInitialize( &color_layout, &layout_maker );
+        color_size = align_up( (uint32_t)dkImageLayoutGetSize( &color_layout ), DK_MEMBLOCK_ALIGNMENT );
+
+        dkImageLayoutMakerDefaults( &layout_maker, deko_device );
+        layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+        layout_maker.format = DkImageFormat_Z24S8;
+        layout_maker.dimensions[0] = width;
+        layout_maker.dimensions[1] = height;
+        dkImageLayoutInitialize( &depth_layout, &layout_maker );
+        depth_size = align_up( (uint32_t)dkImageLayoutGetSize( &depth_layout ), DK_MEMBLOCK_ALIGNMENT );
+
+        total_size = color_size * DEKO3D_FB_COUNT + depth_size;
+        dkMemBlockMakerDefaults( &mem_maker, deko_device, total_size );
+        mem_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+        deko_fb_mem = dkMemBlockCreate( &mem_maker );
+        if (!deko_fb_mem) return 0;
+
+        for (i = 0; i < DEKO3D_FB_COUNT; i++)
+        {
+            dkImageInitialize( &deko_color_imgs[i], &color_layout, deko_fb_mem, i * color_size );
+            fb_ptrs[i] = &deko_color_imgs[i];
+        }
+        dkImageInitialize( &deko_depth_img, &depth_layout, deko_fb_mem, DEKO3D_FB_COUNT * color_size );
+
+        dkSwapchainMakerDefaults( &sc_maker, deko_device, nwindowGetDefault(), fb_ptrs, DEKO3D_FB_COUNT );
+        deko_swapchain = dkSwapchainCreate( &sc_maker );
+        if (!deko_swapchain)
+        {
+            dkMemBlockDestroy( deko_fb_mem );
+            deko_fb_mem = NULL;
+            return 0;
+        }
+        backend_state.swapchain_ready = 1;
+        return 1;
+    }
+#endif
+
+    backend_state.swapchain_ready = 1;
+    return 1;
+}
+
+void deko3d_backend_destroy_swapchain( void )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_queue) dkQueueWaitIdle( deko_queue );
+    if (deko_swapchain) { dkSwapchainDestroy( deko_swapchain ); deko_swapchain = NULL; }
+    if (deko_fb_mem) { dkMemBlockDestroy( deko_fb_mem ); deko_fb_mem = NULL; }
+    deko_frame_slot = -1;
+#endif
+    backend_state.swapchain_ready = 0;
+}
+
+int deko3d_backend_begin_frame( void )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf && deko_frame_slot < 0)
+    {
+        DkImageView color_view, depth_view;
+        DkViewport vp = { 0.0f, 0.0f, (float)backend_state.swapchain_width, (float)backend_state.swapchain_height, 0.0f, 1.0f };
+        DkScissor sc = { 0, 0, backend_state.swapchain_width, backend_state.swapchain_height };
+
+        deko_frame_slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
+        dkCmdBufClear( deko_cmdbuf );
+        dkImageViewDefaults( &color_view, &deko_color_imgs[deko_frame_slot] );
+        dkImageViewDefaults( &depth_view, &deko_depth_img );
+        dkCmdBufBindRenderTarget( deko_cmdbuf, &color_view, &depth_view );
+        dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
+        dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
+    }
+#endif
+    return backend_state.swapchain_ready;
+}
+
+void deko3d_backend_clear( uint32_t flags, uint32_t color_argb, float z, uint32_t stencil )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf)
+    {
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        if (flags & 1u)
+        {
+            float r = ((color_argb >> 16) & 0xFFu) / 255.0f;
+            float g = ((color_argb >> 8) & 0xFFu) / 255.0f;
+            float b = (color_argb & 0xFFu) / 255.0f;
+            float a = ((color_argb >> 24) & 0xFFu) / 255.0f;
+            dkCmdBufClearColorFloat( deko_cmdbuf, 0, DkColorMask_RGBA, r, g, b, a );
+        }
+        if (flags & 6u)
+            dkCmdBufClearDepthStencil( deko_cmdbuf, (flags & 2u) != 0, z, (flags & 4u) ? 0xFFu : 0u, stencil & 0xFFu );
+    }
+#else
+    (void)flags; (void)color_argb; (void)z; (void)stencil;
+#endif
+}
+
+void deko3d_backend_set_viewport( float x, float y, float w, float h, float min_z, float max_z )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf)
+    {
+        DkViewport vp = { x, y, w, h, min_z, max_z };
+        DkScissor sc = { (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h };
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
+        dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
+    }
+#else
+    (void)x; (void)y; (void)w; (void)h; (void)min_z; (void)max_z;
+#endif
+}
+
+void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf && prim_count)
+    {
+        uint32_t vcount = 0;
+        DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &vcount );
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        dkCmdBufDraw( deko_cmdbuf, prim, vcount, 1, start_vertex, 0 );
+    }
+#else
+    (void)prim_type; (void)start_vertex; (void)prim_count;
+#endif
+}
+
+void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint32_t start_index, uint32_t prim_count )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf && prim_count)
+    {
+        uint32_t icount = 0;
+        DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &icount );
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        dkCmdBufDrawIndexed( deko_cmdbuf, prim, icount, 1, start_index, base_vertex, 0 );
+    }
+#else
+    (void)prim_type; (void)base_vertex; (void)start_index; (void)prim_count;
+#endif
+}
+
+int deko3d_backend_present( void )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf && deko_queue)
+    {
+        DkCmdList list;
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        dkCmdBufBarrier( deko_cmdbuf, DkBarrier_Full, 0 );
+        list = dkCmdBufFinishList( deko_cmdbuf );
+        dkQueueSubmitCommands( deko_queue, list );
+        dkQueuePresentImage( deko_queue, deko_swapchain, deko_frame_slot );
+        deko_frame_slot = -1;
+    }
+#endif
+    backend_state.frames_presented++;
+    return 1;
+}
+
 int deko3d_backend_init( const char *runtime_dir )
 {
     if (backend_state.initialized) return 1;
@@ -195,14 +406,20 @@ int deko3d_backend_init( const char *runtime_dir )
             mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
             deko_code_mem = dkMemBlockCreate( &mem_maker );
 
-            dkMemBlockMakerDefaults( &mem_maker, deko_device, 8u * 1024u * 1024u );
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, 16u * 1024u * 1024u );
             mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
             deko_data_mem = dkMemBlockCreate( &mem_maker );
 
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, 2u * 1024u * 1024u );
+            mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            deko_cmd_mem = dkMemBlockCreate( &mem_maker );
+
             dkCmdBufMakerDefaults( &cmd_maker, deko_device );
             deko_cmdbuf = dkCmdBufCreate( &cmd_maker );
+            if (deko_cmdbuf && deko_cmd_mem)
+                dkCmdBufAddMemory( deko_cmdbuf, deko_cmd_mem, 0, 2u * 1024u * 1024u );
 
-            if (deko_queue && deko_code_mem && deko_data_mem && deko_cmdbuf)
+            if (deko_queue && deko_code_mem && deko_data_mem && deko_cmd_mem && deko_cmdbuf)
                 backend_state.native_device_ready = 1;
             else
                 deko3d_backend_shutdown();
@@ -216,9 +433,11 @@ int deko3d_backend_init( const char *runtime_dir )
 
 void deko3d_backend_shutdown( void )
 {
+    deko3d_backend_destroy_swapchain();
 #ifdef WINE_NX_DEKO3D
     if (deko_queue) dkQueueWaitIdle( deko_queue );
     if (deko_cmdbuf) { dkCmdBufDestroy( deko_cmdbuf ); deko_cmdbuf = NULL; }
+    if (deko_cmd_mem) { dkMemBlockDestroy( deko_cmd_mem ); deko_cmd_mem = NULL; }
     if (deko_data_mem) { dkMemBlockDestroy( deko_data_mem ); deko_data_mem = NULL; }
     if (deko_code_mem) { dkMemBlockDestroy( deko_code_mem ); deko_code_mem = NULL; }
     if (deko_queue) { dkQueueDestroy( deko_queue ); deko_queue = NULL; }
