@@ -175,8 +175,14 @@ enum launcher_d3d_renderer
 {
     LAUNCHER_D3D_WINE,
     LAUNCHER_D3D_DXVK,
-    LAUNCHER_D3D_DXVK_VKD3D
+    LAUNCHER_D3D_DXVK_VKD3D,
+    LAUNCHER_D3D_DEKO3D
 };
+
+static inline int launcher_d3d_uses_dxvk( enum launcher_d3d_renderer d3d )
+{
+    return d3d == LAUNCHER_D3D_DXVK || d3d == LAUNCHER_D3D_DXVK_VKD3D;
+}
 
 struct launcher_settings
 {
@@ -285,6 +291,13 @@ static inline const char *launcher_dxvk_directory( unsigned short machine, enum 
     if (source < 0 || source >= DXVK_SOURCE_COUNT) return NULL;
     if (machine == 0x014c) return directories[source][0];
     if (machine == 0x8664) return directories[source][1];
+    return NULL;
+}
+
+static inline const char *launcher_deko3d_directory( unsigned short machine )
+{
+    if (machine == 0x014c) return "deko3d";
+    if (machine == 0x8664) return "deko3d64";
     return NULL;
 }
 
@@ -415,6 +428,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (!launcher_kv_get( kv, "d3d", value, sizeof(value) ) &&
         !launcher_kv_get( kv, "d3d9", value, sizeof(value) )) value[0] = 0;
     settings->d3d = !strcasecmp( value, "wine" ) ? LAUNCHER_D3D_WINE :
+                    !strcasecmp( value, "deko3d" ) ? LAUNCHER_D3D_DEKO3D :
                     !strcasecmp( value, "dxvk" ) || !strcasecmp( value, "dxvk+vkd3d" ) ?
                     LAUNCHER_D3D_DXVK_VKD3D : LAUNCHER_D3D_DXVK;
     settings->dxvk_source = DXVK_SOURCE_OFFICIAL;
@@ -476,7 +490,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
 {
     static const char *states[] = { NULL, "0", "1" };
 
-    if (settings->d3d < LAUNCHER_D3D_WINE || settings->d3d > LAUNCHER_D3D_DXVK_VKD3D ||
+    if (settings->d3d < LAUNCHER_D3D_WINE || settings->d3d > LAUNCHER_D3D_DEKO3D ||
         settings->dxvk_hud < 0 || settings->dxvk_hud >= LAUNCHER_HUD_COUNT ||
         settings->dxvk_source < 0 || settings->dxvk_source >= DXVK_SOURCE_COUNT ||
         settings->frame_limit < 0 || settings->frame_limit >= LAUNCHER_FRAME_LIMIT_COUNT ||
@@ -495,7 +509,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                                            settings->framebuffer ? "framebuffer" : "compositor" ) &&
            launcher_kv_set( kv, "d3d9", NULL ) &&
            launcher_kv_set( kv, "d3d", settings->d3d == LAUNCHER_D3D_WINE ? "wine" :
-                            settings->d3d == LAUNCHER_D3D_DXVK_VKD3D ? "dxvk+vkd3d" : NULL ) &&
+                            settings->d3d == LAUNCHER_D3D_DXVK_VKD3D ? "dxvk+vkd3d" :
+                            settings->d3d == LAUNCHER_D3D_DEKO3D ? "deko3d" : NULL ) &&
            launcher_kv_set( kv, "dxvk-source", settings->dxvk_source == DXVK_SOURCE_SAREK ? "sarek" :
                             settings->dxvk_source == DXVK_SOURCE_GPLASYNC ? "gplasync" :
                             settings->dxvk_source == DXVK_SOURCE_SWITCH ? "switch" : NULL ) &&

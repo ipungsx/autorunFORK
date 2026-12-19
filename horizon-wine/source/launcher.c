@@ -2050,7 +2050,7 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
             (api == 12 && (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
                            p->settings.dxvk_source == DXVK_SOURCE_SWITCH))) return 0;
     }
-    if (p->settings.d3d != LAUNCHER_D3D_WINE && !prepare_program_graphics( l, p )) return 0;
+    if (launcher_d3d_uses_dxvk( p->settings.d3d ) && !prepare_program_graphics( l, p )) return 0;
     p->missing = 0;
     p->launched_order = l->catalog.next_order++;
     save_library( l );
@@ -2513,15 +2513,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         {
             ADD_ROW( ROW_D3D9, SECTION_GRAPHICS, "Direct3D renderer",
                       "Wine uses its built-in renderer. DXVK uses Vulkan for Direct3D 9/10/11; "
-                      "DXVK + VKD3D adds Direct3D 12. "
-                     "Graphics DLLs next to the game have priority." );
+                      "DXVK + VKD3D adds Direct3D 12. Deko3D (Experimental) uses the native Switch "
+                      "deko3d D3D9 backend with on-disk .dksh shader caching. "
+                      "Graphics DLLs next to the game have priority." );
             row->kind = UI_ROW_DROPDOWN;
-            row->choices = 3;
-            row->download = p->settings.d3d != LAUNCHER_D3D_WINE &&
+            row->choices = 4;
+            row->download = launcher_d3d_uses_dxvk( p->settings.d3d ) &&
                             (!dxvk_ready || (p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D && !vkd3d.installed));
             snprintf( row->value, sizeof(row->value), "%s%s%s",
                       p->settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
-                      p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D",
+                      p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" :
+                      p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ? "DXVK + VKD3D" : "Deko3D (Experimental)",
                       row->download ? " (download required)" : "",
                       dxvk_beside ? " (app DLL first)" : "" );
 
@@ -2535,7 +2537,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                           vkd3d.installed ? "Bundled" : "Not installed" );
             }
 
-            if (p->settings.d3d != LAUNCHER_D3D_WINE)
+            if (launcher_d3d_uses_dxvk( p->settings.d3d ))
             {
                 ADD_ROW( ROW_DXVK_VERSION, SECTION_GRAPHICS, "DXVK version",
                          p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ?
@@ -2809,16 +2811,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_D3D9:
         {
-            static const char *const names[] = { "Wine", "DXVK", "DXVK + VKD3D" };
+            static const char *const names[] = { "Wine", "DXVK", "DXVK + VKD3D", "Deko3D (Experimental)" };
             struct launcher_settings previous = p->settings;
-            struct ui_row items[3] = {0};
+            struct ui_row items[4] = {0};
             int selected;
 
             if (action == UI_ACTION_RESET) selected = LAUNCHER_D3D_DXVK;
             else if (action == UI_ACTION_CHOOSE)
             {
-                for (i = 0; i < 3; i++) snprintf( items[i].label, sizeof(items[i].label), "%s", names[i] );
-                selected = ui_settings_dropdown( ui, &list, items, 3, p->settings.d3d );
+                for (i = 0; i < 4; i++) snprintf( items[i].label, sizeof(items[i].label), "%s", names[i] );
+                selected = ui_settings_dropdown( ui, &list, items, 4, p->settings.d3d );
                 if (selected < 0) break;
             }
             else break;
@@ -2832,7 +2834,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 p->settings.dxvk_source = DXVK_SOURCE_OFFICIAL;
                 p->settings.dxvk_version[0] = 0;
             }
-            if (selected != LAUNCHER_D3D_WINE && !prepare_program_graphics( l, p ))
+            if (launcher_d3d_uses_dxvk( selected ) && !prepare_program_graphics( l, p ))
             {
                 p->settings = previous;
                 break;

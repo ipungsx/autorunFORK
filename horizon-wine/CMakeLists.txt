@@ -995,11 +995,21 @@ set_source_files_properties(source/launcher_game_settings.c source/launcher_inpu
 set_property(SOURCE source/launcher_update.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_BUILD_VERSION)
 # The mark in the corner is only there in the build that generates it.
 set_property(SOURCE source/launcher.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_HAS_EMBEDDED_LOGO)
+find_library(SWITCH_DEKO3D deko3d HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+find_path(SWITCH_DEKO3D_INCLUDE deko3d.h HINTS "$ENV{DEVKITPRO}/portlibs/switch/include")
+target_sources(wine-nx-runtime PRIVATE source/deko3d_backend.c)
+if(SWITCH_DEKO3D AND SWITCH_DEKO3D_INCLUDE)
+    message(STATUS "Deko3D: ${SWITCH_DEKO3D}")
+    set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY INCLUDE_DIRECTORIES "${SWITCH_DEKO3D_INCLUDE}")
+    set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_DEKO3D)
+endif()
 target_link_libraries(wine-nx-runtime PRIVATE
     ${SWITCH_SDL2_TTF} ${SWITCH_SDL2}
     ${SWITCH_CURL} ${SWITCH_MBEDTLS} ${SWITCH_MBEDX509} ${SWITCH_MBEDCRYPTO} ${SWITCH_MINIZIP}
     ${SWITCH_FREETYPE} ${SWITCH_PNG} ${SWITCH_TURBOJPEG} ${SWITCH_BZ2} ${SWITCH_Z} ${SWITCH_ZSTD} ${SWITCH_HARFBUZZ}
-    ${SWITCH_EGL} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU} stdc++ nx m)
+    ${SWITCH_EGL} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU}
+    $<$<BOOL:${SWITCH_DEKO3D}>:${SWITCH_DEKO3D}>
+    stdc++ nx m)
 
 find_program(NACPTOOL nacptool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
 find_program(ELF2NRO elf2nro HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")

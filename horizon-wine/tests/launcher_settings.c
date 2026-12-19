@@ -163,6 +163,15 @@ static void test_settings( const char *dir )
     assert( !strcmp( launcher_dxvk_directory( 0x8664, DXVK_SOURCE_GPLASYNC ), "dxvk-gplasync64" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x014c, DXVK_SOURCE_SWITCH ), "dxvk-switch" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x8664, DXVK_SOURCE_SWITCH ), "dxvk-switch64" ) );
+    assert( !strcmp( launcher_deko3d_directory( 0x014c ), "deko3d" ) );
+    assert( !strcmp( launcher_deko3d_directory( 0x8664 ), "deko3d64" ) );
+    assert( !launcher_deko3d_directory( 0xaa64 ) );
+    load_text( &kv, "d3d=deko3d\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.d3d == LAUNCHER_D3D_DEKO3D && !launcher_d3d_uses_dxvk( settings.d3d ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "d3d=deko3d\n" ) );
+    assert( launcher_d3d_uses_dxvk( LAUNCHER_D3D_DXVK ) && launcher_d3d_uses_dxvk( LAUNCHER_D3D_DXVK_VKD3D ) );
+    assert( !launcher_d3d_uses_dxvk( LAUNCHER_D3D_WINE ) );
     assert( !launcher_dxvk_directory( 0xaa64, DXVK_SOURCE_OFFICIAL ) &&
             !launcher_dxvk_directory( 0, DXVK_SOURCE_OFFICIAL ) );
     assert( LAUNCHER_HUD_COUNT == 4 );

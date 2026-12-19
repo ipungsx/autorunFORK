@@ -48,6 +48,7 @@
 #include "std_stream_lines.h"
 #include "thread_profile.h"
 #include "dxvk_releases.h"
+#include "deko3d_backend.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
 #include "game_fixes.h"
@@ -1884,7 +1885,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
 
     if (api < 0) return NULL;
     if (api) runtime_d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
-    if (runtime_d3d != LAUNCHER_D3D_WINE)
+    if (launcher_d3d_uses_dxvk( runtime_d3d ))
     {
         dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, main_image_info.Machine, runtime_dxvk_version, &dxvk );
         if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)
@@ -1900,7 +1901,27 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     fex_environment_size = runtime_fex_environment( target, fex_environment, sizeof(fex_environment) );
     dos_dirname( dos_path, current_dir, sizeof(current_dir) );
     snprintf( nt_path, sizeof(nt_path), "\\??\\%s", dos_path );
-    if (vkd3d.installed &&
+    if (runtime_d3d == LAUNCHER_D3D_DEKO3D)
+    {
+        const char *deko_dir = launcher_deko3d_directory( main_image_info.Machine );
+        const struct deko3d_backend_state *state;
+
+        deko3d_backend_init( RUNTIME_DIR );
+        state = deko3d_backend_status();
+        log_line( "[DEKO3D] backend initialized (native=%s, cache=%s)",
+                  state->native_device_ready ? "ready" : deko3d_backend_available() ? "failed" : "stub",
+                  state->cache_dir );
+        if (deko_dir && deko3d_backend_payload_ready( RUNTIME_DIR, main_image_info.Machine ))
+        {
+            snprintf( graphics_path, sizeof(graphics_path), "C:\\%s;", deko_dir );
+            log_line( "[DEKO3D] %s payload C:\\%s; application-local DLLs take priority",
+                      main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", deko_dir );
+        }
+        else
+            log_line( "[DEKO3D] payload C:\\%s\\d3d9.dll not installed; falling back to Wine Direct3D",
+                      deko_dir ? deko_dir : "deko3d" );
+    }
+    else if (vkd3d.installed &&
         launcher_vkd3d_version_directory( main_image_info.Machine, vkd3d.bundled ? "" : vkd3d.version,
                                           vkd3d_dir, sizeof(vkd3d_dir) ))
     {
@@ -1908,21 +1929,24 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         log_line( "[VKD3D] payload C:\\%s; application-local DLLs take priority", vkd3d_dir );
     }
     /* Keep native DXVK DLLs separate for each guest architecture. */
-    if (dxvk.installed &&
-        launcher_dxvk_version_directory( main_image_info.Machine, runtime_dxvk_source,
-                                         dxvk.bundled ? "" : dxvk.version,
-                                         dxvk_dir, sizeof(dxvk_dir) ))
+    if (launcher_d3d_uses_dxvk( runtime_d3d ))
     {
-        snprintf( graphics_path, sizeof(graphics_path), "%sC:\\%s;", vkd3d_path, dxvk_dir );
-        if (dxvk.version[0])
-            log_line( "[DXVK] %s payload C:\\%s (version %s); application-local DLLs take priority",
-                      main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir, dxvk.version );
+        if (dxvk.installed &&
+            launcher_dxvk_version_directory( main_image_info.Machine, runtime_dxvk_source,
+                                             dxvk.bundled ? "" : dxvk.version,
+                                             dxvk_dir, sizeof(dxvk_dir) ))
+        {
+            snprintf( graphics_path, sizeof(graphics_path), "%sC:\\%s;", vkd3d_path, dxvk_dir );
+            if (dxvk.version[0])
+                log_line( "[DXVK] %s payload C:\\%s (version %s); application-local DLLs take priority",
+                          main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir, dxvk.version );
+            else
+                log_line( "[DXVK] %s bundled payload C:\\%s; application-local DLLs take priority",
+                          main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir );
+        }
         else
-            log_line( "[DXVK] %s bundled payload C:\\%s; application-local DLLs take priority",
-                      main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir );
+            log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
     }
-    else if (runtime_d3d != LAUNCHER_D3D_WINE)
-        log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
     snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
@@ -2012,7 +2036,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     {
         const char *value = entry;
 
-        if (runtime_d3d == LAUNCHER_D3D_WINE && !strncmp( entry, "DXVK_", 5 )) continue;
+        if (!launcher_d3d_uses_dxvk( runtime_d3d ) && !strncmp( entry, "DXVK_", 5 )) continue;
         if (!strncmp( entry, "DXVK_ASYNC=", 11 ) &&
             (runtime_dxvk_source != DXVK_SOURCE_GPLASYNC || !dxvk.installed)) continue;
         if (!strncmp( entry, "DXVK_HUD=", 9 ))
@@ -3506,6 +3530,7 @@ static int return_to_launcher( void )
     }
 #endif
     release_thread_local_pages();
+    deko3d_backend_shutdown();
     /* Mesa's worker threads outlive the program that made work for them. */
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
@@ -4190,7 +4215,7 @@ int main( int argc, char **argv )
 #endif
             memcpy( runtime_vkd3d_version, settings.vkd3d_version, sizeof(runtime_vkd3d_version) );
             memcpy( runtime_dxvk_version, settings.dxvk_version, sizeof(runtime_dxvk_version) );
-            if (runtime_d3d != LAUNCHER_D3D_WINE)
+            if (launcher_d3d_uses_dxvk( runtime_d3d ))
             {
                 struct launcher_kv graphics;
                 struct dxvk_version selected;
@@ -4241,7 +4266,8 @@ int main( int argc, char **argv )
                       settings.framebuffer < 0 ? "global" : settings.framebuffer ? "framebuffer" : "compositor",
 #ifdef WINE_NX_MESA_SWITCH
                       settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
-                      settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D" );
+                      settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" :
+                      settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ? "DXVK + VKD3D" : "Deko3D (Experimental)" );
 #else
                       settings.d3d != LAUNCHER_D3D_WINE ? "Wine (DXVK needs the Vulkan runtime)" : "Wine" );
 #endif
