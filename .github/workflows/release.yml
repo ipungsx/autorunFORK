@@ -56,14 +56,10 @@ jobs:
               git config --global --add safe.directory "*"
               sh horizon-wine/build-boot-bundle.sh
               mkdir -p horizon-wine/toolchains/deko3d/lib horizon-wine/toolchains/deko3d/include
-              if [ -f /opt/devkitpro/portlibs/switch/lib/libdeko3d.a ]; then
-                cp /opt/devkitpro/portlibs/switch/lib/libdeko3d.a horizon-wine/toolchains/deko3d/lib/
-                cp -r /opt/devkitpro/portlibs/switch/include/deko3d* horizon-wine/toolchains/deko3d/include/
-              elif command -v dkp-pacman >/dev/null 2>&1; then
-                dkp-pacman -Sy --noconfirm deko3d
-                cp /opt/devkitpro/portlibs/switch/lib/libdeko3d.a horizon-wine/toolchains/deko3d/lib/
-                cp -r /opt/devkitpro/portlibs/switch/include/deko3d* horizon-wine/toolchains/deko3d/include/
-              fi
+              DEKO_LIB="$(find /opt/devkitpro -name 'libdeko3d.a' | head -n 1)"
+              DEKO_HDR="$(find /opt/devkitpro -name 'deko3d.h' | head -n 1)"
+              cp "$DEKO_LIB" horizon-wine/toolchains/deko3d/lib/
+              cp -r "$(dirname "$DEKO_HDR")"/deko3d* horizon-wine/toolchains/deko3d/include/
               ls -la horizon-wine/toolchains/deko3d/lib/ horizon-wine/toolchains/deko3d/include/
             '
 
