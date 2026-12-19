@@ -103,6 +103,11 @@ jobs:
               fi
             '
 
+      - name: Build Autorun Switch package
+        run: |
+          set -eu
+          sh build.sh --jobs "$(nproc)"
+
       - name: Build Windows Deko3D d3d9.dll bridge
         run: |
           set -eu
@@ -111,11 +116,6 @@ jobs:
           cp horizon-wine/deko3d-d3d9/build/x32/d3d9.dll horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d/
           cp horizon-wine/deko3d-d3d9/build/x64/d3d9.dll horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d64/
           (cd horizon-wine/build-autorun/deko3d-pkg && zip -r ../deko3d-d3d9.zip drive_c)
-
-      - name: Build Autorun Switch package
-        run: |
-          set -eu
-          sh build.sh --jobs "$(nproc)"
           ls -lh horizon-wine/build-autorun/
           sha256sum horizon-wine/build-autorun/autorun-*.zip horizon-wine/build-autorun/deko3d-d3d9.zip
 
