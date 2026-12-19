@@ -105,13 +105,9 @@ int main(void)
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.zip\",\"direct_asset_url\":\"https://gitlab.com/Ph42oN/dxvk-gplasync/zip\"},"
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.tar.gz\","
             "\"direct_asset_url\":\"https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/releases/dxvk-gplasync-v3.1.1-1.tar.gz\"}]}}]";
-        static const char sw[] = "["
-            "{\"tag_name\":\"v2640-perf-2\",\"draft\":false,\"prerelease\":false,"
-            "\"assets\":[{\"name\":\"autorun-v2640-perf-2.zip\","
-            "\"browser_download_url\":\"https://github.com/ipungsx/autorunFORK/releases/download/v2640-perf-2/autorun-v2640-perf-2.zip\"}]},"
-            "{\"tag_name\":\"dxvk-switch-1.0.0\",\"draft\":false,\"prerelease\":false,"
+        static const char sw[] = "[{\"tag_name\":\"v1.0.0\",\"draft\":false,\"prerelease\":false,"
             "\"assets\":[{\"name\":\"dxvk-switch-1.0.0.tar.gz\","
-            "\"browser_download_url\":\"https://github.com/ipungsx/autorunFORK/releases/download/dxvk-switch-1.0.0/dxvk-switch-1.0.0.tar.gz\"}]}]";
+            "\"browser_download_url\":\"https://github.com/ipungsx/dxvk-switch/releases/download/v1.0.0/dxvk-switch-1.0.0.tar.gz\"}]}]";
         int seen = 0;
 
         assert( parse_release_page( &dxvk_backend, (const unsigned char *)official, strlen(official), readback, 4, &seen ) == 1 );
@@ -124,7 +120,7 @@ int main(void)
         assert( seen == 1 && !strcmp( readback[0].version, "3.1.1-1" ) );
         seen = 0;
         assert( parse_release_page( &switch_backend, (const unsigned char *)sw, strlen(sw), readback, 4, &seen ) == 1 );
-        assert( seen == 2 && !strcmp( readback[0].version, "1.0.0" ) );
+        assert( seen == 1 && !strcmp( readback[0].version, "1.0.0" ) );
     }
 
     assert( dxvk_release_catalog( DXVK_SOURCE_OFFICIAL, root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
