@@ -249,6 +249,7 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
     params->shader_hash = hash;
     params->cache_hit = 0;
     params->glsl_translated = 0;
+    params->dksh_compiled = 0;
     params->shader_id = 0;
 
     pthread_mutex_lock( &deko3d_mutex );
@@ -284,6 +285,16 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
                 {
                     glsl = tmp;
                     params->glsl_translated = 1;
+                    if (!cached && root && deko3d_runtime_compiler_available())
+                    {
+                        char cache_path[832];
+                        if (deko3d_shader_cache_path( root, hash, cache_path, sizeof(cache_path) ) &&
+                            deko3d_compile_glsl_to_dksh( params->stage == NX_DEKO3D_STAGE_PIXEL, glsl, cache_path ) &&
+                            deko3d_shader_cache_lookup( root, hash, &cached, &cached_size ))
+                        {
+                            params->dksh_compiled = 1;
+                        }
+                    }
                 }
                 else free( tmp );
             }

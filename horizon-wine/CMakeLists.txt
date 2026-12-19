@@ -1004,12 +1004,17 @@ if(SWITCH_DEKO3D AND SWITCH_DEKO3D_INCLUDE)
     set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY INCLUDE_DIRECTORIES "${SWITCH_DEKO3D_INCLUDE}")
     set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_DEKO3D)
 endif()
+set(SWITCH_UAM_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/toolchains/uam/libuam_runtime.o")
+if(EXISTS "${SWITCH_UAM_OBJ}")
+    message(STATUS "Deko3D runtime compiler (uam): ${SWITCH_UAM_OBJ}")
+endif()
 target_link_libraries(wine-nx-runtime PRIVATE
     ${SWITCH_SDL2_TTF} ${SWITCH_SDL2}
     ${SWITCH_CURL} ${SWITCH_MBEDTLS} ${SWITCH_MBEDX509} ${SWITCH_MBEDCRYPTO} ${SWITCH_MINIZIP}
     ${SWITCH_FREETYPE} ${SWITCH_PNG} ${SWITCH_TURBOJPEG} ${SWITCH_BZ2} ${SWITCH_Z} ${SWITCH_ZSTD} ${SWITCH_HARFBUZZ}
     ${SWITCH_EGL} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU}
     $<$<BOOL:${SWITCH_DEKO3D}>:${SWITCH_DEKO3D}>
+    $<$<BOOL:$<FILE_EXISTS:${SWITCH_UAM_OBJ}>>:${SWITCH_UAM_OBJ}>
     stdc++ nx m)
 
 find_program(NACPTOOL nacptool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")

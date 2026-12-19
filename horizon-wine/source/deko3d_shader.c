@@ -333,3 +333,32 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
     if (info_out) *info_out = info;
     return 1;
 }
+
+extern int deko3d_uam_compile_glsl_to_dksh( int is_pixel, const char *glsl_source, const char *dksh_path )
+    __attribute__((weak));
+
+int deko3d_runtime_compiler_available( void )
+{
+    return &deko3d_uam_compile_glsl_to_dksh != NULL;
+}
+
+int deko3d_compile_glsl_to_dksh( int is_pixel, const char *glsl_source, const char *dksh_path )
+{
+    char temp[896];
+
+    if (!glsl_source || !glsl_source[0] || !dksh_path || !dksh_path[0]) return 0;
+    if (!&deko3d_uam_compile_glsl_to_dksh) return 0;
+    if ((size_t)snprintf( temp, sizeof(temp), "%s.new", dksh_path ) >= sizeof(temp)) return 0;
+    if (!deko3d_uam_compile_glsl_to_dksh( is_pixel, glsl_source, temp ))
+    {
+        remove( temp );
+        return 0;
+    }
+    remove( dksh_path );
+    if (rename( temp, dksh_path ))
+    {
+        remove( temp );
+        return 0;
+    }
+    return 1;
+}

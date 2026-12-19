@@ -20,4 +20,7 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
                                    char *glsl_out, size_t glsl_size,
                                    struct deko3d_shader_info *info_out );
 
+int deko3d_runtime_compiler_available( void );
+int deko3d_compile_glsl_to_dksh( int is_pixel, const char *glsl_source, const char *dksh_path );
+
 #endif

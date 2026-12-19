@@ -78,6 +78,7 @@ struct nx_deko3d_create_shader_params
     uint32_t shader_id;
     uint32_t cache_hit;
     uint32_t glsl_translated;
+    uint32_t dksh_compiled;
 };
 
 struct nx_deko3d_destroy_shader_params

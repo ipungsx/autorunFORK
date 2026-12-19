@@ -7,6 +7,24 @@
 #define WINE_UNIX_LIB
 #include "../source/deko3d_unix.c"
 
+static int mock_uam_calls;
+
+int deko3d_uam_compile_glsl_to_dksh( int is_pixel, const char *glsl_source, const char *dksh_path )
+{
+    unsigned char fake_dksh[64];
+    FILE *f;
+
+    (void)is_pixel;
+    if (!strstr( glsl_source, "#version 460" )) return 0;
+    memset( fake_dksh, 0x7A, sizeof(fake_dksh) );
+    memcpy( fake_dksh, "DKSH", 4 );
+    if (!(f = fopen( dksh_path, "wb" ))) return 0;
+    fwrite( fake_dksh, 1, sizeof(fake_dksh), f );
+    fclose( f );
+    mock_uam_calls++;
+    return 1;
+}
+
 int main( void )
 {
     char root[] = "/tmp/deko3d-unix-test-XXXXXX";
@@ -34,10 +52,10 @@ int main( void )
     float consts[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
     unsigned char pixels[64 * 64 * 4];
     const uint32_t ps_bc[] = { 0xFFFF0300u, (2u << 24) | 1u, 0x800F0000u, 0x80E40000u, 0x0000FFFFu };
-    unsigned char dksh[64];
 
     assert( mkdtemp( root ) );
     assert( deko3d_backend_init( root ) );
+    assert( deko3d_runtime_compiler_available() == 1 );
     assert( wine_nx_deko3d_unix_count == nx_deko3d_funcs_count );
     assert( wine_nx_deko3d_wow64_unix_count == nx_deko3d_funcs_count );
 
@@ -79,20 +97,19 @@ int main( void )
     sc_p.data_ptr = (uint64_t)(uintptr_t)consts;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_shader_constants]( &sc_p ) == STATUS_SUCCESS );
 
-    memset( dksh, 0x42, sizeof(dksh) );
-    memcpy( dksh, "DKSH", 4 );
+    /* First run: cache miss -> auto-translate D3D9 -> GLSL -> compile .dksh -> save to cache -> load GPU */
     sh_p.device_id = create_dev.device_id;
     sh_p.stage = NX_DEKO3D_STAGE_PIXEL;
     sh_p.bytecode_ptr = (uint64_t)(uintptr_t)ps_bc;
     sh_p.bytecode_size = sizeof(ps_bc);
-    sh_p.dksh_ptr = (uint64_t)(uintptr_t)dksh;
-    sh_p.dksh_size = sizeof(dksh);
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_shader]( &sh_p ) == STATUS_SUCCESS );
-    assert( sh_p.shader_id == 1 && sh_p.cache_hit == 0 && sh_p.glsl_translated == 1 );
+    assert( sh_p.shader_id == 1 && sh_p.cache_hit == 0 && sh_p.glsl_translated == 1 && sh_p.dksh_compiled == 1 );
+    assert( mock_uam_calls == 1 );
 
-    sh_p.dksh_ptr = 0; sh_p.dksh_size = 0;
+    /* Second run: instant cache hit without invoking compiler again */
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_create_shader]( &sh_p ) == STATUS_SUCCESS );
-    assert( sh_p.shader_id == 2 && sh_p.cache_hit == 1 );
+    assert( sh_p.shader_id == 2 && sh_p.cache_hit == 1 && sh_p.dksh_compiled == 0 );
+    assert( mock_uam_calls == 1 );
 
     vp_p.device_id = create_dev.device_id;
     assert( wine_nx_deko3d_unix_funcs[nx_deko3d_set_viewport]( &vp_p ) == STATUS_SUCCESS );
