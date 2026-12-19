@@ -9613,7 +9613,6 @@ static struct horizon_user_window *horizon_server_mouse_target_from_point_locked
     struct horizon_user_window *deep, *win, *parent;
 
     if (!scope) return NULL;
-    horizon_server_map_point_raw_to_virt_locked( &x, &y );
     deep = horizon_server_child_window_from_point_locked( scope, x, y );
     if (!deep || deep->tid == scope->tid) return scope;
     win = deep;
