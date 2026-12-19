@@ -62,6 +62,7 @@ struct deko3d_buffer_slot
     uint32_t size;
     uint32_t usage;
     uint32_t format;
+    uint64_t gpu_addr;
     void *data;
 };
 
@@ -301,6 +302,8 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
             shader_slots[i].dksh_size = cached_size;
             shader_slots[i].glsl_source = glsl;
             params->shader_id = i + 1;
+            if (cached && cached_size)
+                deko3d_backend_load_shader( params->shader_id, cached, cached_size );
             pthread_mutex_unlock( &deko3d_mutex );
             return STATUS_SUCCESS;
         }
@@ -422,6 +425,7 @@ static NTSTATUS nx_deko3d_update_buffer_unix( void *args )
         return STATUS_INVALID_PARAMETER;
     }
     memcpy( (unsigned char *)buf->data + params->offset, (const void *)(uintptr_t)params->data_ptr, params->size );
+    deko3d_backend_upload_buffer( params->buffer_id, buf->data, buf->size, &buf->gpu_addr );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -547,6 +551,11 @@ static NTSTATUS nx_deko3d_set_stream_source_unix( void *args )
     slot->streams[params->stream].buffer_id = params->buffer_id;
     slot->streams[params->stream].offset = params->offset;
     slot->streams[params->stream].stride = params->stride;
+    if (params->buffer_id && params->buffer_id <= NX_DEKO3D_MAX_BUFFERS && buffer_slots[params->buffer_id - 1].in_use)
+    {
+        struct deko3d_buffer_slot *b = &buffer_slots[params->buffer_id - 1];
+        deko3d_backend_bind_vbo( params->stream, b->gpu_addr + params->offset, b->size - params->offset, params->stride );
+    }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -564,6 +573,11 @@ static NTSTATUS nx_deko3d_set_indices_unix( void *args )
         return STATUS_INVALID_HANDLE;
     }
     slot->index_buffer_id = params->buffer_id;
+    if (params->buffer_id && params->buffer_id <= NX_DEKO3D_MAX_BUFFERS && buffer_slots[params->buffer_id - 1].in_use)
+    {
+        struct deko3d_buffer_slot *b = &buffer_slots[params->buffer_id - 1];
+        deko3d_backend_bind_ibo( b->gpu_addr, b->format == 102 ); /* D3DFMT_INDEX32 = 102 */
+    }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -604,6 +618,7 @@ static NTSTATUS nx_deko3d_set_shader_constants_unix( void *args )
     memcpy( bank + params->start_register * 4u,
             (const void *)(uintptr_t)params->data_ptr,
             (size_t)params->vec4_count * 4u * sizeof(float) );
+    deko3d_backend_upload_constants( params->stage == NX_DEKO3D_STAGE_PIXEL, bank, 256 );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -620,6 +635,7 @@ static NTSTATUS nx_deko3d_draw_primitive_unix( void *args )
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
+    deko3d_backend_bind_shaders( params->vertex_shader_id, params->pixel_shader_id );
     deko3d_backend_draw( params->prim_type, params->start_vertex, params->prim_count );
     slot->draw_calls++;
     pthread_mutex_unlock( &deko3d_mutex );
@@ -638,6 +654,7 @@ static NTSTATUS nx_deko3d_draw_indexed_primitive_unix( void *args )
         pthread_mutex_unlock( &deko3d_mutex );
         return STATUS_INVALID_HANDLE;
     }
+    deko3d_backend_bind_shaders( params->vertex_shader_id, params->pixel_shader_id );
     deko3d_backend_draw_indexed( params->prim_type, params->base_vertex,
                                  params->start_index, params->prim_count );
     slot->draw_calls++;

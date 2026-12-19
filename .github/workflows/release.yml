@@ -27,7 +27,7 @@ jobs:
       - name: Install host build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bison flex ninja-build
+          sudo apt-get install -y -qq bison flex ninja-build mingw-w64 zip
 
       - name: Pre-fetch boot payload sources
         run: |
@@ -44,22 +44,39 @@ jobs:
           curl -fL --retry 3 -o "$work/hoc-2.6.0.zip" \
             'https://github.com/Horizon-OC/Horizon-OC/releases/download/2.6.0-rel/dist.zip'
 
-      - name: Build boot payloads inside switch-dev
+      - name: Build boot payloads and libdeko3d inside switch-dev
         run: |
           set -eu
           image="$(cat horizon-wine/switch-dev.txt)"
           docker pull -q "$image"
+          git clone --depth 1 https://github.com/devkitPro/deko3d.git horizon-wine/toolchains/deko3d-src
           docker run --rm -v "$PWD:/work" -w /work \
             -e WINE_NX_JOBS="$(nproc)" \
             -e DEVKITPRO=/opt/devkitpro-release \
-            "$image" sh -ec 'git config --global --add safe.directory "*" && sh horizon-wine/build-boot-bundle.sh'
+            "$image" sh -ec '
+              git config --global --add safe.directory "*"
+              sh horizon-wine/build-boot-bundle.sh
+              make -C horizon-wine/toolchains/deko3d-src -j"$(nproc)"
+              mkdir -p horizon-wine/toolchains/deko3d/lib horizon-wine/toolchains/deko3d/include
+              cp horizon-wine/toolchains/deko3d-src/lib/libdeko3d.a horizon-wine/toolchains/deko3d/lib/
+              cp -r horizon-wine/toolchains/deko3d-src/include/* horizon-wine/toolchains/deko3d/include/
+            '
+
+      - name: Build Windows Deko3D d3d9.dll bridge
+        run: |
+          set -eu
+          make -C horizon-wine/deko3d-d3d9
+          mkdir -p horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d64
+          cp horizon-wine/deko3d-d3d9/build/x32/d3d9.dll horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d/
+          cp horizon-wine/deko3d-d3d9/build/x64/d3d9.dll horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d64/
+          (cd horizon-wine/build-autorun/deko3d-pkg && zip -r ../deko3d-d3d9.zip drive_c)
 
       - name: Build Autorun Switch package
         run: |
           set -eu
           sh build.sh --jobs "$(nproc)"
           ls -lh horizon-wine/build-autorun/
-          sha256sum horizon-wine/build-autorun/autorun-*.zip
+          sha256sum horizon-wine/build-autorun/autorun-*.zip horizon-wine/build-autorun/deko3d-d3d9.zip
 
       - name: Upload assets to GitHub Release
         env:
@@ -76,4 +93,5 @@ jobs:
           fi
           gh release upload "$TAG" --clobber \
             horizon-wine/build-autorun/autorun-*.zip \
+            horizon-wine/build-autorun/deko3d-d3d9.zip \
             horizon-wine/tools/patch_echopatch.py

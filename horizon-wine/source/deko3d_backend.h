@@ -18,6 +18,8 @@ struct deko3d_backend_state
     unsigned int cache_hits;
     unsigned int cache_misses;
     unsigned int frames_presented;
+    unsigned int gpu_buffers_uploaded;
+    unsigned int gpu_shaders_loaded;
 };
 
 int deko3d_backend_available( void );
@@ -32,6 +34,12 @@ void deko3d_backend_destroy_swapchain( void );
 int deko3d_backend_begin_frame( void );
 void deko3d_backend_clear( uint32_t flags, uint32_t color_argb, float z, uint32_t stencil );
 void deko3d_backend_set_viewport( float x, float y, float w, float h, float min_z, float max_z );
+int deko3d_backend_upload_buffer( uint32_t slot_id, const void *data, size_t size, uint64_t *gpu_addr_out );
+void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size, uint32_t stride );
+void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit );
+void deko3d_backend_upload_constants( int is_pixel, const float *data, uint32_t vec4_count );
+int deko3d_backend_load_shader( uint32_t slot_id, const void *dksh_data, size_t dksh_size );
+void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id );
 void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count );
 void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint32_t start_index, uint32_t prim_count );
 int deko3d_backend_present( void );
