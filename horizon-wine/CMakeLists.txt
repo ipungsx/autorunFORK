@@ -638,6 +638,7 @@ add_executable(wine-nx-runtime
     source/audio_unix.c
     source/wma_unix.c
     source/xinput_unix.c
+    source/deko3d_unix.c
     source/thread_profile.c
     source/compositor.c
     source/osk.c
@@ -746,7 +747,7 @@ endif()
 # libnx's service macros use C11's static_assert, which the rest of the tree,
 # built as gnu99, does not have.
 set_source_files_properties(source/forwarder.c PROPERTIES COMPILE_OPTIONS "-std=gnu11")
-set_source_files_properties(source/audio_unix.c source/wma_unix.c source/xinput_unix.c
+set_source_files_properties(source/audio_unix.c source/wma_unix.c source/xinput_unix.c source/deko3d_unix.c
     source/schannel_mbedtls.c source/crypt32_roots.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
 include(cmake/Media.cmake)
 target_include_directories(wine-nx-runtime PRIVATE "${WINE_NX_PE_BUILD_DIR}/include")
