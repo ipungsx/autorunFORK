@@ -470,6 +470,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_INIT_FIRST_THREAD 5
 #define HORIZON_REQ_INIT_THREAD 6
 #define HORIZON_REQ_TERMINATE_THREAD 8
+#define HORIZON_REQ_GET_PROCESS_INFO 9
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -483,6 +484,8 @@ struct horizon_fd_queue
 #define HORIZON_REQ_COMPARE_OBJECTS 25
 #define HORIZON_REQ_SET_OBJECT_PERMANENCE 26
 #define HORIZON_REQ_OPEN_PROCESS 27
+#define HORIZON_REQ_READ_PROCESS_MEMORY 84
+#define HORIZON_REQ_WRITE_PROCESS_MEMORY 85
 #define HORIZON_REQ_OPEN_THREAD 28
 #define HORIZON_REQ_SELECT 29
 #define HORIZON_REQ_CREATE_EVENT 30
@@ -640,6 +643,11 @@ struct horizon_fd_queue
 #define HORIZON_REQ_FREE_USER_HANDLE 279
 #define HORIZON_REQ_SET_CURSOR 280
 #define HORIZON_REQ_GET_NEXT_THREAD 295
+#define HORIZON_REQ_SET_HOOK 199
+#define HORIZON_REQ_REMOVE_HOOK 200
+#define HORIZON_REQ_START_HOOK_CHAIN 201
+#define HORIZON_REQ_FINISH_HOOK_CHAIN 202
+#define HORIZON_REQ_GET_HOOK_INFO 203
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_OBJECT_NAME_EXISTS 0x40000000u
 #define HORIZON_STATUS_IMAGE_MACHINE_TYPE_MISMATCH 0x4000000eu
@@ -705,6 +713,8 @@ struct horizon_fd_queue
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define HORIZON_PROCESS_ALL_ACCESS 0x001fffffu
 #define HORIZON_PROCESS_QUERY_LIMITED_INFORMATION 0x1000u
+#define HORIZON_PROCESS_VM_READ 0x0010u
+#define HORIZON_PROCESS_VM_WRITE 0x0020u
 #define HORIZON_THREAD_CREATE_SUSPENDED 0x00000001u
 #define HORIZON_SET_THREAD_INFO_PRIORITY 0x01u
 #define HORIZON_SET_THREAD_INFO_BASE_PRIORITY 0x02u
@@ -714,6 +724,8 @@ struct horizon_fd_queue
 #define HORIZON_IMAGE_FILE_MACHINE_AMD64 0x8664
 #define HORIZON_IMAGE_FILE_MACHINE_I386 0x014c
 static unsigned short horizon_process_machine = HORIZON_IMAGE_FILE_MACHINE_ARM64;
+static unsigned long long horizon_process_peb; /* horizon_server_objects_mutex */
+static long long horizon_process_start_time;   /* horizon_server_objects_mutex */
 unsigned int horizon_set_process_machine( unsigned short machine )
 {
     if (machine != HORIZON_IMAGE_FILE_MACHINE_ARM64 &&
@@ -1054,6 +1066,23 @@ struct horizon_get_thread_info_reply
     int suspend_count;
     unsigned int flags;
     unsigned int desc_len;
+};
+
+struct horizon_get_process_info_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int pid;
+    unsigned int ppid;
+    unsigned long long affinity;
+    unsigned long long peb;
+    long long start_time;
+    long long end_time;
+    unsigned int session_id;
+    int exit_code;
+    unsigned short priority;
+    unsigned short base_priority;
+    unsigned short disable_boost;
+    unsigned short machine;
 };
 
 struct horizon_get_thread_times_request
@@ -3126,7 +3155,7 @@ struct horizon_window_shm
 };
 
 /* queue_shm_t. Its access time stays 0, so win32u always asks get_message
- * instead of trusting the bits to skip it; hooks are not supported. */
+ * instead of trusting the bits to skip it. */
 struct horizon_queue_shm
 {
     long long access_time;
@@ -5184,19 +5213,24 @@ static unsigned int horizon_process_map_access( unsigned int access )
     return access;
 }
 
-unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+static unsigned int horizon_server_check_process_handle_locked( unsigned int handle, unsigned int right )
 {
     struct horizon_server_handle_entry *entry;
-    unsigned int status = HORIZON_STATUS_SUCCESS;
+
+    if (handle == HORIZON_CURRENT_PROCESS_HANDLE) return HORIZON_STATUS_SUCCESS;
+    if (!(entry = horizon_server_find_handle_locked( handle ))) return HORIZON_STATUS_INVALID_HANDLE;
+    if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    if (!(entry->access & right)) return HORIZON_STATUS_ACCESS_DENIED;
+    return HORIZON_STATUS_SUCCESS;
+}
+
+unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+{
+    unsigned int status;
 
     if (!mask) return HORIZON_STATUS_ACCESS_VIOLATION;
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (handle != HORIZON_CURRENT_PROCESS_HANDLE)
-    {
-        if (!(entry = horizon_server_find_handle_locked( handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else if (!(entry->access & HORIZON_PROCESS_QUERY_LIMITED_INFORMATION)) status = HORIZON_STATUS_ACCESS_DENIED;
-    }
+    status = horizon_server_check_process_handle_locked( handle, HORIZON_PROCESS_QUERY_LIMITED_INFORMATION );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (!status) *mask = horizon_get_system_affinity_mask();
     return status;
@@ -6361,6 +6395,9 @@ static unsigned long long horizon_server_timer_clock(void)
 static struct horizon_obj_locator horizon_free_queue_shm[32];
 static unsigned int horizon_free_queue_shm_count;
 
+static void horizon_server_publish_hooks_locked( struct horizon_msgq *queue );
+static void horizon_server_remove_thread_hooks_locked( unsigned int tid );
+
 /* The thread's message queue, created with its shared data and waitable
  * object on first use. */
 static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
@@ -6401,6 +6438,7 @@ static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
     queue->sync = sync;
     queue->shm_id = locator.id;
     queue->shm_offset = locator.offset;
+    horizon_server_publish_hooks_locked( queue );
     return queue;
 }
 
@@ -6478,6 +6516,7 @@ static void horizon_server_destroy_queue_locked( unsigned int tid )
     struct horizon_msgq *queue = horizon_msgq_find( &horizon_msg_queues, tid );
     struct horizon_server_object *sync;
 
+    horizon_server_remove_thread_hooks_locked( tid );
     horizon_server_release_input_locked( tid );
     if (!queue) return;
     sync = queue->sync;
@@ -6651,6 +6690,494 @@ static int horizon_server_handle_free_user_handle( struct horizon_server_connect
     horizon_trace( "[HZUSER] free_user_handle type=%u hwnd=%08x err=%08x\n",
                    request->type, request->handle, reply.error );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+#define HORIZON_NTUSER_OBJ_HOOK 0x0f
+#define HORIZON_WH_MINHOOK (-1)
+#define HORIZON_WH_JOURNALPLAYBACK 1
+#define HORIZON_WH_CALLWNDPROCRET 12
+#define HORIZON_WH_KEYBOARD_LL 13
+#define HORIZON_WH_MOUSE_LL 14
+#define HORIZON_WH_WINEVENT 15
+#define HORIZON_HOOK_KINDS 17
+#define HORIZON_MSG_HOOK_LL 9
+#define HORIZON_HOOK_LL_PENDING_MAX 64
+
+struct horizon_set_hook_request
+{
+    struct horizon_server_request_header header;
+    int id;
+    unsigned int pid;
+    unsigned int tid;
+    int event_min;
+    int event_max;
+    unsigned long long proc;
+    int flags;
+    int unicode;
+};
+
+struct horizon_set_hook_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int handle;
+    char __pad_12[4];
+};
+
+struct horizon_remove_hook_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+    unsigned long long proc;
+    int id;
+    char __pad_28[4];
+};
+
+struct horizon_start_hook_chain_request
+{
+    struct horizon_server_request_header header;
+    int id;
+    int event;
+    unsigned int window;
+    int object_id;
+    int child_id;
+};
+
+struct horizon_start_hook_chain_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int handle;
+    unsigned int pid;
+    unsigned int tid;
+    int unicode;
+    unsigned long long proc;
+};
+
+struct horizon_finish_hook_chain_request
+{
+    struct horizon_server_request_header header;
+    int id;
+};
+
+struct horizon_get_hook_info_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+    int get_next;
+    int event;
+    unsigned int window;
+    int object_id;
+    int child_id;
+    char __pad_36[4];
+};
+
+struct horizon_get_hook_info_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int handle;
+    int id;
+    unsigned int pid;
+    unsigned int tid;
+    unsigned long long proc;
+    int unicode;
+    char __pad_36[4];
+};
+
+struct horizon_window_hook
+{
+    struct horizon_window_hook *next;
+    unsigned int handle;
+    int index;
+    unsigned int tid;
+    unsigned int owner;
+    unsigned long long proc;
+    int unicode;
+    unsigned char *module;
+    unsigned int module_size;
+};
+
+static struct horizon_window_hook *horizon_window_hooks;
+static int horizon_window_hook_chains[HORIZON_HOOK_KINDS];
+
+static struct horizon_window_hook *horizon_window_hook_from_locked( struct horizon_window_hook *hook, int index,
+                                                                    unsigned int tid, int global )
+{
+    for (; hook; hook = hook->next)
+        if (hook->index == index && hook->proc && (global ? !hook->tid : hook->tid == tid)) return hook;
+    return NULL;
+}
+
+static struct horizon_window_hook *horizon_window_hook_first_locked( int index, unsigned int tid )
+{
+    struct horizon_window_hook *hook = horizon_window_hook_from_locked( horizon_window_hooks, index, tid, 0 );
+
+    return hook ? hook : horizon_window_hook_from_locked( horizon_window_hooks, index, tid, 1 );
+}
+
+static struct horizon_window_hook *horizon_window_hook_next_locked( struct horizon_window_hook *hook, unsigned int tid )
+{
+    struct horizon_window_hook *next;
+
+    if (!hook->tid) return horizon_window_hook_from_locked( hook->next, hook->index, tid, 1 );
+    if ((next = horizon_window_hook_from_locked( hook->next, hook->index, tid, 0 ))) return next;
+    return horizon_window_hook_from_locked( horizon_window_hooks, hook->index, tid, 1 );
+}
+
+static struct horizon_window_hook *horizon_window_hook_find_locked( unsigned int handle )
+{
+    struct horizon_window_hook *hook;
+
+    for (hook = horizon_window_hooks; hook; hook = hook->next)
+        if (hook->handle == handle) return hook;
+    return NULL;
+}
+
+static int horizon_window_hook_low_level( int id )
+{
+    return id == HORIZON_WH_KEYBOARD_LL || id == HORIZON_WH_MOUSE_LL;
+}
+
+static unsigned int horizon_window_hook_runner_locked( const struct horizon_window_hook *hook, unsigned int tid )
+{
+    if (!horizon_window_hook_low_level( hook->index + HORIZON_WH_MINHOOK ) || hook->owner == tid) return 0;
+    return hook->owner;
+}
+
+static unsigned int horizon_server_hook_ll_pending_locked( const struct horizon_msgq *queue )
+{
+    const struct horizon_msgq_sent *sent;
+    unsigned int count = 0;
+
+    for (sent = queue->sent; sent; sent = sent->next)
+        if (sent->type == HORIZON_MSG_HOOK_LL) count++;
+    return count;
+}
+
+static void horizon_server_queue_hook_ll_locked( int id, unsigned int msg, unsigned long long lparam, int x, int y,
+                                                 unsigned int time, unsigned long long info, unsigned int flags )
+{
+    struct horizon_hardware_msg_data *data;
+    struct horizon_server_object *thread;
+    struct horizon_msgq_result *result;
+    struct horizon_window_hook *hook;
+    struct horizon_msgq_sent *sent;
+    struct horizon_msgq *queue;
+
+    if (!(hook = horizon_window_hook_from_locked( horizon_window_hooks, id - HORIZON_WH_MINHOOK, 0, 1 ))) return;
+    for (thread = horizon_server_threads; thread; thread = thread->thread_next)
+        if (thread->thread.tid == hook->owner && !thread->thread.terminated) break;
+    if (!thread || !(queue = horizon_server_queue_locked( hook->owner ))) return;
+    if (horizon_server_hook_ll_pending_locked( queue ) >= HORIZON_HOOK_LL_PENDING_MAX) return;
+
+    sent = calloc( 1, sizeof(*sent) );
+    data = calloc( 1, sizeof(*data) );
+    result = calloc( 1, sizeof(*result) );
+    if (!sent || !data || !result)
+    {
+        free( sent );
+        free( data );
+        free( result );
+        return;
+    }
+    data->info = info;
+    data->size = sizeof(*data);
+    data->flags = flags;
+    data->source.device = id == HORIZON_WH_KEYBOARD_LL ? HORIZON_IMDT_KEYBOARD : HORIZON_IMDT_MOUSE;
+    data->source.origin = HORIZON_IMO_HARDWARE;
+    sent->type = HORIZON_MSG_HOOK_LL;
+    sent->msg = id;
+    sent->wparam = msg;
+    sent->lparam = lparam;
+    sent->x = x;
+    sent->y = y;
+    sent->time = time;
+    sent->data = (unsigned char *)data;
+    sent->data_size = sizeof(*data);
+    sent->result = result;
+    result->msg = sent;
+    result->receiver = queue;
+    *queue->sent_tail = sent;
+    queue->sent_tail = &sent->next;
+    horizon_msgq_touch( queue, HORIZON_MSGQ_QS_SENDMESSAGE );
+    horizon_server_refresh_queue_locked( queue, horizon_server_timer_clock() );
+}
+
+static void horizon_server_publish_hooks_locked( struct horizon_msgq *queue )
+{
+    struct horizon_obj_locator locator = { queue->shm_id, queue->shm_offset };
+    struct horizon_shared_object *shared;
+    struct horizon_window_hook *hook;
+    int counts[HORIZON_HOOK_KINDS] = {0};
+
+    for (hook = horizon_window_hooks; hook; hook = hook->next)
+        if (hook->proc && (!hook->tid || hook->tid == queue->tid)) counts[hook->index]++;
+    if (!(shared = horizon_server_shared_object_locked( locator )) || shared->id != queue->shm_id) return;
+    if (!memcmp( shared->shm.queue.hooks_count, counts, sizeof(counts) )) return;
+    memcpy( shared->shm.queue.hooks_count, counts, sizeof(counts) );
+    horizon_server_flush_session_range_locked(
+        queue->shm_offset, offsetof( struct horizon_shared_object, shm ) + sizeof(struct horizon_queue_shm) );
+}
+
+static void horizon_server_publish_all_hooks_locked( void )
+{
+    struct horizon_msgq *queue;
+
+    for (queue = horizon_msg_queues.head; queue; queue = queue->next)
+        horizon_server_publish_hooks_locked( queue );
+}
+
+static void horizon_server_free_hook_handle_locked( unsigned int handle )
+{
+    unsigned int low = handle & 0xffff, index;
+    struct horizon_user_entry *entry;
+
+    if (!horizon_session_data || low < HORIZON_FIRST_USER_HANDLE || ((low - HORIZON_FIRST_USER_HANDLE) & 1)) return;
+    index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
+    if (index >= horizon_user_handle_count) return;
+    entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
+    if (entry->type != HORIZON_NTUSER_OBJ_HOOK || entry->generation != (handle >> 16)) return;
+    entry->offset = 0;
+    entry->tid = 0;
+    entry->pid = 0;
+    entry->id = 0;
+    entry->uniq = (unsigned int)entry->generation << 16;
+    horizon_server_flush_session_range_locked(
+        offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry), sizeof(*entry) );
+}
+
+static void horizon_window_hook_free_locked( struct horizon_window_hook *hook )
+{
+    struct horizon_window_hook **link;
+
+    for (link = &horizon_window_hooks; *link; link = &(*link)->next)
+    {
+        if (*link != hook) continue;
+        *link = hook->next;
+        break;
+    }
+    horizon_server_free_hook_handle_locked( hook->handle );
+    free( hook->module );
+    free( hook );
+}
+
+static void horizon_window_hook_remove_locked( struct horizon_window_hook *hook )
+{
+    hook->proc = 0;
+    if (!horizon_window_hook_chains[hook->index]) horizon_window_hook_free_locked( hook );
+}
+
+static void horizon_server_remove_thread_hooks_locked( unsigned int tid )
+{
+    struct horizon_window_hook *hook, *next;
+    int removed = 0;
+
+    for (hook = horizon_window_hooks; hook; hook = next)
+    {
+        next = hook->next;
+        if (!hook->proc || (hook->tid != tid && hook->owner != tid)) continue;
+        horizon_window_hook_remove_locked( hook );
+        removed = 1;
+    }
+    if (removed) horizon_server_publish_all_hooks_locked();
+}
+
+static unsigned int horizon_window_hook_module_locked( const struct horizon_window_hook *hook, unsigned int max,
+                                                       unsigned char *module, unsigned int size )
+{
+    unsigned int length = hook->module_size;
+
+    if (length > max) length = max;
+    if (length > size) length = size;
+    if (length) memcpy( module, hook->module, length );
+    return length;
+}
+
+static int horizon_server_handle_set_hook( struct horizon_server_connection *connection,
+                                           const unsigned char *message, const unsigned char *data,
+                                           unsigned int data_size )
+{
+    const struct horizon_set_hook_request *request = (const void *)message;
+    struct horizon_obj_locator locator = {0};
+    struct horizon_set_hook_reply reply;
+    struct horizon_window_hook *hook = NULL;
+
+    memset( &reply, 0, sizeof(reply) );
+    if (!request->proc || request->id < HORIZON_WH_MINHOOK || request->id > HORIZON_WH_WINEVENT ||
+        (request->pid && request->pid != connection->pid))
+        reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+    else if ((request->id > HORIZON_WH_CALLWNDPROCRET && !horizon_window_hook_low_level( request->id )) ||
+             (request->id >= 0 && request->id <= HORIZON_WH_JOURNALPLAYBACK))
+        reply.header.error = HORIZON_STATUS_NOT_IMPLEMENTED;
+    else if (horizon_window_hook_low_level( request->id ) && request->tid)
+        reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+    else if (!(hook = calloc( 1, sizeof(*hook) )) || (data_size && !(hook->module = malloc( data_size ))))
+        reply.header.error = HORIZON_STATUS_NO_MEMORY;
+    if (!reply.header.error)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        reply.header.error = horizon_server_alloc_user_handle_locked( HORIZON_NTUSER_OBJ_HOOK, locator,
+                                                                      connection->pid, connection->tid,
+                                                                      &hook->handle );
+        if (!reply.header.error)
+        {
+            hook->index = request->id - HORIZON_WH_MINHOOK;
+            hook->tid = request->tid;
+            hook->owner = connection->tid;
+            hook->proc = request->proc;
+            hook->unicode = request->unicode;
+            hook->module_size = data_size;
+            if (data_size) memcpy( hook->module, data, data_size );
+            hook->next = horizon_window_hooks;
+            horizon_window_hooks = hook;
+            reply.handle = hook->handle;
+            horizon_server_publish_all_hooks_locked();
+            hook = NULL;
+        }
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    if (hook)
+    {
+        free( hook->module );
+        free( hook );
+    }
+    horizon_trace( "[HZHOOK] set id=%d tid=%04x owner=%04x module=%u -> %08x err=%08x\n",
+                   request->id, request->tid, connection->tid, data_size, reply.handle, reply.header.error );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_remove_hook( struct horizon_server_connection *connection,
+                                              const unsigned char *message )
+{
+    const struct horizon_remove_hook_request *request = (const void *)message;
+    struct horizon_server_reply_header reply = { 0, 0 };
+    struct horizon_window_hook *hook = NULL;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (request->handle)
+    {
+        if (!(hook = horizon_window_hook_find_locked( request->handle )) || !hook->proc)
+            reply.error = HORIZON_STATUS_INVALID_HANDLE;
+    }
+    else if (!request->proc || request->id < HORIZON_WH_MINHOOK || request->id > HORIZON_WH_WINEVENT)
+        reply.error = HORIZON_STATUS_INVALID_PARAMETER;
+    else
+    {
+        for (hook = horizon_window_hooks; hook; hook = hook->next)
+            if (hook->proc == request->proc && hook->tid == connection->tid &&
+                hook->index == request->id - HORIZON_WH_MINHOOK) break;
+        if (!hook) reply.error = HORIZON_STATUS_INVALID_PARAMETER;
+    }
+    if (!reply.error)
+    {
+        horizon_window_hook_remove_locked( hook );
+        horizon_server_publish_all_hooks_locked();
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_trace( "[HZHOOK] remove %08x err=%08x\n", request->handle, reply.error );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_start_hook_chain( struct horizon_server_connection *connection,
+                                                   const unsigned char *message )
+{
+    const struct horizon_start_hook_chain_request *request = (const void *)message;
+    struct horizon_start_hook_chain_reply reply;
+    struct horizon_window_hook *hook;
+    unsigned char module[520];
+
+    memset( &reply, 0, sizeof(reply) );
+    if (request->id < HORIZON_WH_MINHOOK || request->id > HORIZON_WH_WINEVENT)
+    {
+        reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+    }
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if ((hook = horizon_window_hook_first_locked( request->id - HORIZON_WH_MINHOOK, connection->tid )))
+    {
+        reply.handle = hook->handle;
+        reply.unicode = hook->unicode;
+        reply.proc = hook->proc;
+        if ((reply.tid = horizon_window_hook_runner_locked( hook, connection->tid ))) reply.pid = connection->pid;
+        reply.header.reply_size = horizon_window_hook_module_locked( hook, request->header.reply_size,
+                                                                     module, sizeof(module) );
+        horizon_window_hook_chains[hook->index]++;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), module,
+                                       reply.header.reply_size );
+}
+
+static int horizon_server_handle_finish_hook_chain( struct horizon_server_connection *connection,
+                                                    const unsigned char *message )
+{
+    const struct horizon_finish_hook_chain_request *request = (const void *)message;
+    struct horizon_server_reply_header reply = { 0, 0 };
+    struct horizon_window_hook *hook, *next;
+    int index = request->id - HORIZON_WH_MINHOOK;
+
+    if (request->id < HORIZON_WH_MINHOOK || request->id > HORIZON_WH_WINEVENT)
+        reply.error = HORIZON_STATUS_INVALID_PARAMETER;
+    else
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        if (!horizon_window_hook_chains[index]) reply.error = HORIZON_STATUS_INVALID_PARAMETER;
+        else if (!--horizon_window_hook_chains[index])
+        {
+            for (hook = horizon_window_hooks; hook; hook = next)
+            {
+                next = hook->next;
+                if (hook->index == index && !hook->proc) horizon_window_hook_free_locked( hook );
+            }
+        }
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_get_hook_info( struct horizon_server_connection *connection,
+                                                const unsigned char *message )
+{
+    const struct horizon_get_hook_info_request *request = (const void *)message;
+    struct horizon_get_hook_info_reply reply;
+    struct horizon_window_hook *hook;
+    unsigned char module[520];
+
+    memset( &reply, 0, sizeof(reply) );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(hook = horizon_window_hook_find_locked( request->handle )) ||
+        (hook->tid && hook->tid != connection->tid))
+        reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+    else if (!request->get_next || (hook = horizon_window_hook_next_locked( hook, connection->tid )))
+    {
+        reply.handle = hook->handle;
+        reply.id = hook->index + HORIZON_WH_MINHOOK;
+        reply.unicode = hook->unicode;
+        reply.proc = hook->proc;
+        if ((reply.tid = horizon_window_hook_runner_locked( hook, connection->tid ))) reply.pid = connection->pid;
+        reply.header.reply_size = horizon_window_hook_module_locked( hook, request->header.reply_size,
+                                                                     module, sizeof(module) );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), module,
+                                       reply.header.reply_size );
+}
+
+static int horizon_server_handle_window_hook( struct horizon_server_connection *connection,
+                                              const unsigned char *message, int req,
+                                              const unsigned char *data, unsigned int data_size )
+{
+    switch (req)
+    {
+    case HORIZON_REQ_SET_HOOK:
+        return horizon_server_handle_set_hook( connection, message, data, data_size );
+    case HORIZON_REQ_REMOVE_HOOK:
+        return horizon_server_handle_remove_hook( connection, message );
+    case HORIZON_REQ_START_HOOK_CHAIN:
+        return horizon_server_handle_start_hook_chain( connection, message );
+    case HORIZON_REQ_FINISH_HOOK_CHAIN:
+        return horizon_server_handle_finish_hook_chain( connection, message );
+    default:
+        return horizon_server_handle_get_hook_info( connection, message );
+    }
 }
 
 static struct horizon_user_window *horizon_server_find_window_locked( unsigned int handle )
@@ -7014,7 +7541,12 @@ static int horizon_server_handle_init_process_done( struct horizon_server_connec
     }
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (connection->thread) connection->thread->thread.teb = request->teb;
+    if (connection->thread)
+    {
+        connection->thread->thread.teb = request->teb;
+        horizon_process_start_time = connection->thread->thread.creation_time;
+    }
+    horizon_process_peb = request->peb;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     memset( &reply, 0, sizeof(reply) );
@@ -7163,6 +7695,53 @@ static int horizon_server_handle_open_process( struct horizon_server_connection 
     {
         entry->access = horizon_process_map_access( request->access );
         reply.handle = entry->handle;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+struct horizon_process_handle_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+};
+
+/* A handle to a process is always to this one, whose memory the client reaches
+ * itself (NtReadVirtualMemory), as it can take a fault on the way. The server
+ * says whether the handle allows it. */
+static int horizon_server_handle_process_memory( struct horizon_server_connection *connection,
+                                                 const unsigned char *message, unsigned int right )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    unsigned int status;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    status = horizon_server_check_process_handle_locked( request->handle, right );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_status( connection->reply_fd, status );
+}
+
+/* What a process handle says of the one process there is: it runs, at normal priority. */
+static int horizon_server_handle_get_process_info( struct horizon_server_connection *connection,
+                                                   const unsigned char *message )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    struct horizon_get_process_info_reply reply = {0};
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    reply.header.error = horizon_server_check_process_handle_locked( request->handle,
+                                                                     HORIZON_PROCESS_QUERY_LIMITED_INFORMATION );
+    if (!reply.header.error)
+    {
+        reply.pid = connection->pid;
+        reply.affinity = horizon_get_system_affinity_mask();
+        reply.peb = horizon_process_peb;
+        reply.start_time = horizon_process_start_time;
+        reply.session_id = 1;
+        reply.exit_code = HORIZON_STATUS_PENDING;
+        reply.priority = 2; /* PROCESS_PRIOCLASS_NORMAL */
+        reply.base_priority = 8;
+        reply.machine = horizon_process_machine;
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -8157,6 +8736,16 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
                                                        struct horizon_rectangle *window_rect,
                                                        struct horizon_rectangle *client_rect );
 
+static void horizon_server_publish_window_paint_locked( const struct horizon_user_window *window, int fresh )
+{
+    struct horizon_msgq *queue = horizon_msgq_find( &horizon_msg_queues, window->tid );
+
+    if (!queue) return;
+    if (fresh && (window->style & HORIZON_WS_VISIBLE))
+        horizon_msgq_touch( queue, HORIZON_MSGQ_QS_PAINT );
+    horizon_server_refresh_queue_locked( queue, horizon_server_timer_clock() );
+}
+
 static void horizon_server_mark_window_update_locked( struct horizon_user_window *window,
                                                       struct horizon_rectangle dirty,
                                                       int erase )
@@ -8169,6 +8758,7 @@ static void horizon_server_mark_window_update_locked( struct horizon_user_window
         window->update_rect = dirty;
     window->has_update_rect = 1;
     if (erase) window->needs_erase = 1;
+    horizon_server_publish_window_paint_locked( window, 1 );
 }
 
 static void horizon_server_redraw_children_locked( struct horizon_user_window *parent,
@@ -8747,7 +9337,7 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
     struct horizon_set_window_pos_reply reply;
     struct horizon_user_window *window, *previous;
     struct horizon_rectangle old_window, old_client;
-    int geometry_changed;
+    int geometry_changed, was_visible;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
@@ -8779,6 +9369,7 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
         window->visible_rect = data_size >= sizeof(*extra) ? extra[0] : request->window;
         window->surface_rect = data_size >= 2 * sizeof(*extra) ? extra[1] : window->visible_rect;
         window->paint_flags = request->paint_flags;
+        was_visible = !!(window->style & HORIZON_WS_VISIBLE);
         if (request->swp_flags & HORIZON_SWP_SHOWWINDOW) window->style |= HORIZON_WS_VISIBLE;
         if (request->swp_flags & HORIZON_SWP_HIDEWINDOW) window->style &= ~HORIZON_WS_VISIBLE;
         reply.new_style = window->style;
@@ -8814,6 +9405,20 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
             }
             reply.surface_win = window->handle;
         }
+        if ((geometry_changed || !was_visible) && (window->style & HORIZON_WS_VISIBLE) &&
+            !(request->swp_flags & HORIZON_SWP_NOREDRAW))
+        {
+            struct horizon_rectangle win_screen, client_screen;
+
+            horizon_server_window_screen_rects_locked( window, &win_screen, &client_screen );
+            if (!was_visible) horizon_server_mark_window_update_locked( window, client_screen, 1 );
+            horizon_server_redraw_children_locked( window, win_screen, HORIZON_RDW_ALLCHILDREN );
+            horizon_trace( "[HZPAINT] setpos expose hwnd=%08x rect=%d,%d-%d,%d shown=%d\n",
+                           window->handle, win_screen.left, win_screen.top,
+                           win_screen.right, win_screen.bottom, !was_visible );
+        }
+        if (geometry_changed || (request->swp_flags & (HORIZON_SWP_SHOWWINDOW | HORIZON_SWP_HIDEWINDOW)))
+            horizon_server_publish_window_paint_locked( window, 0 );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -8844,12 +9449,18 @@ static void horizon_server_collect_windows_from_point_locked( struct horizon_use
 {
     struct horizon_rectangle window_rect, client_rect;
     struct horizon_user_window *child;
+    int is_root = !window->parent;
 
-    horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
-    if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    if (!is_root)
+    {
+        if ((window->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) return;
+        horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
+        if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    }
 
-    if (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
-        horizon_server_point_in_rect( &client_rect, x, y ))
+    if (is_root || (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
+                    horizon_server_point_in_rect( &client_rect, x, y )))
     {
         for (child = horizon_windows; child; child = child->next)
         {
@@ -8965,6 +9576,51 @@ static struct horizon_user_window *horizon_server_shallow_window_from_point_lock
         if (horizon_server_point_in_rect( &rect, x, y )) return window;
     }
     return NULL;
+}
+
+static struct horizon_user_window *horizon_server_child_window_from_point_locked(
+    struct horizon_user_window *parent, int x, int y )
+{
+    struct horizon_user_window *child;
+    struct horizon_rectangle rect, client;
+
+    horizon_server_window_screen_rects_locked( parent, &rect, &client );
+    if ((parent->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+        !horizon_server_point_in_rect( &client, x, y ))
+        return parent;
+
+    for (child = horizon_windows; child; child = child->next)
+    {
+        struct horizon_rectangle crect, cclient;
+
+        if (child->parent != parent->handle) continue;
+        if (!(child->style & HORIZON_WS_VISIBLE)) continue;
+        if ((child->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) continue;
+        horizon_server_window_screen_rects_locked( child, &crect, &cclient );
+        if (!horizon_server_point_in_rect( &crect, x, y )) continue;
+        if ((child->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+            !horizon_server_point_in_rect( &cclient, x, y ))
+            return child;
+        return horizon_server_child_window_from_point_locked( child, x, y );
+    }
+    return parent;
+}
+
+static struct horizon_user_window *horizon_server_mouse_target_from_point_locked(
+    struct horizon_user_window *scope, int x, int y )
+{
+    struct horizon_user_window *deep, *win, *parent;
+
+    if (!scope) return NULL;
+    horizon_server_map_point_raw_to_virt_locked( &x, &y );
+    deep = horizon_server_child_window_from_point_locked( scope, x, y );
+    if (!deep || deep->tid == scope->tid) return scope;
+    win = deep;
+    while (win->parent && (parent = horizon_server_find_window_locked( win->parent )) &&
+           parent->tid == deep->tid)
+        win = parent;
+    return win;
 }
 
 void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
@@ -9169,6 +9825,47 @@ static const struct horizon_mouse_button_event
     { HORIZON_MOUSEEVENTF_RIGHTUP,   HORIZON_WM_RBUTTONUP,   HORIZON_MK_RBUTTON, HORIZON_VK_RBUTTON, 0 },
 };
 
+#define HORIZON_WM_MBUTTONDOWN 0x0207
+#define HORIZON_WM_MBUTTONUP 0x0208
+#define HORIZON_WM_MOUSEWHEEL 0x020a
+#define HORIZON_WM_XBUTTONDOWN 0x020b
+#define HORIZON_WM_XBUTTONUP 0x020c
+#define HORIZON_WM_MOUSEHWHEEL 0x020e
+
+static void horizon_server_queue_mouse_hook_ll_locked( unsigned int flags, unsigned int data, int dx, int dy,
+                                                       unsigned int time, unsigned long long info )
+{
+    static const unsigned int messages[] =
+    {
+        HORIZON_WM_MOUSEMOVE, HORIZON_WM_LBUTTONDOWN, HORIZON_WM_LBUTTONUP, HORIZON_WM_RBUTTONDOWN,
+        HORIZON_WM_RBUTTONUP, HORIZON_WM_MBUTTONDOWN, HORIZON_WM_MBUTTONUP, HORIZON_WM_XBUTTONDOWN,
+        HORIZON_WM_XBUTTONUP, 0, 0, HORIZON_WM_MOUSEWHEEL, HORIZON_WM_MOUSEHWHEEL,
+    };
+    unsigned long long mouse_data = data << 16;
+    unsigned int i;
+
+    if (!horizon_window_hook_from_locked( horizon_window_hooks, HORIZON_WH_MOUSE_LL - HORIZON_WH_MINHOOK, 0, 1 ))
+        return;
+    for (i = 0; i < sizeof(messages) / sizeof(messages[0]); i++)
+    {
+        if (!messages[i] || !(flags & (1u << i))) continue;
+        horizon_server_queue_hook_ll_locked( HORIZON_WH_MOUSE_LL, messages[i], mouse_data, i ? 0 : dx, i ? 0 : dy,
+                                             time, info, 0 );
+    }
+}
+
+static void horizon_server_queue_key_hook_ll_locked( const struct horizon_hw_keyboard_input *kbd,
+                                                     const struct horizon_key_event *event, unsigned int time )
+{
+    unsigned int vkey = kbd->vkey & 0xff;
+
+    if (vkey == HORIZON_KBD_VK_MENU || vkey == HORIZON_KBD_VK_CONTROL || vkey == HORIZON_KBD_VK_SHIFT)
+        vkey = event->vkey;
+    horizon_server_queue_hook_ll_locked( HORIZON_WH_KEYBOARD_LL, event->message,
+                                         (unsigned long long)(kbd->scan & 0xff) << 16 | vkey, 0, 0, time, kbd->info,
+                                         event->data_flags );
+}
+
 /* A controller key (wine_nx_send_keys, dlls/win32u/winnx_drv.c), as
  * server/queue.c queues it: WM_INPUT for a raw keyboard registration, which is
  * how DirectInput 8 reads keys, and the key message for the focus window unless
@@ -9198,6 +9895,7 @@ static int horizon_server_handle_send_keyboard( struct horizon_server_connection
         time = kbd->time ? kbd->time : horizon_server_input_time();
         horizon_keyboard_event( desktop->keystate, &horizon_alt_pressed, kbd->vkey, kbd->scan, kbd->flags,
                                 (unsigned int)kbd->info, &event );
+        horizon_server_queue_key_hook_ll_locked( kbd, &event, time );
         if (request->win) focus = horizon_server_find_window_locked( request->win );
         if (!focus && input && input->focus) focus = horizon_server_find_window_locked( input->focus );
         if (!focus && input && input->active) focus = horizon_server_find_window_locked( input->active );
@@ -9344,11 +10042,16 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
         desktop->cursor.last_change = time;
 
         if (input && input->capture) target = horizon_server_find_window_locked( input->capture );
-        if (!target && request->win) target = horizon_server_find_window_locked( request->win );
-        if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+        if (!target)
+        {
+            if (request->win) target = horizon_server_find_window_locked( request->win );
+            if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+            target = horizon_server_mouse_target_from_point_locked( target, x, y );
+        }
         if (target) target_handle = target->handle;
         horizon_server_log_mouse_target_locked( target, x, y, input ? input->capture : 0 );
         if (target) input = horizon_server_input_shared_locked( target->tid );
+        horizon_server_queue_mouse_hook_ll_locked( flags, mouse->data, dx, dy, time, mouse->info );
 
         if (raw_device)
         {
@@ -9369,8 +10072,8 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
             if (!(flags & event->flag)) continue;
             if (event->down) horizon_mouse_buttons |= event->mk;
             else horizon_mouse_buttons &= ~event->mk;
-            if (input) input->keystate[event->vk] = event->down ? 0x80 : 0;
-            desktop->keystate[event->vk] = event->down ? 0x80 : 0;
+            if (input) input->keystate[event->vk] = event->down ? (input->keystate[event->vk] | 0x80) : (input->keystate[event->vk] & ~0x80);
+            desktop->keystate[event->vk] = event->down ? (desktop->keystate[event->vk] | 0xc0) : (desktop->keystate[event->vk] & ~0x80);
             if (!legacy) continue;
             if ((status = horizon_server_queue_mouse_locked( target, event->msg,
                                                              horizon_mouse_buttons, x, y, time,
@@ -10189,6 +10892,8 @@ static int horizon_server_handle_redraw_window( struct horizon_server_connection
                        window->has_internal_paint, window->needs_erase, window->needs_nonclient,
                        window->update_rect.left, window->update_rect.top,
                        window->update_rect.right, window->update_rect.bottom, status );
+        horizon_server_publish_window_paint_locked( window,
+                                                   !!(request->flags & HORIZON_RDW_INTERNALPAINT) );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_status( connection->reply_fd, status );
@@ -10405,6 +11110,10 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
             reply.header.reply_size = data_size;
             if (!(request->flags & HORIZON_UPDATE_NOREGION))
             {
+                if (target->has_update_rect &&
+                    (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_ERASE)))
+                    horizon_server_redraw_children_locked( target, rect, 0 );
+
                 if (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_INTERNALPAINT))
                 {
                     target->has_update_rect = 0;
@@ -10417,6 +11126,7 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
                     if (update_flags & HORIZON_UPDATE_ERASE) target->needs_erase = 0;
                     if (update_flags & HORIZON_UPDATE_NONCLIENT) target->needs_nonclient = 0;
                 }
+                horizon_server_publish_window_paint_locked( target, 0 );
             }
         }
         horizon_trace( "[HZPAINT] get_update hwnd=%08x from=%08x req=%x child=%08x flags=%x size=%u has=%u internal=%u erase=%u nc=%u rect=%d,%d-%d,%d err=%08x\n",
@@ -10917,6 +11627,17 @@ static int horizon_server_handle_kill_win_timer( struct horizon_server_connectio
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
+static void horizon_server_hook_ll_point_locked( struct horizon_get_message_reply *reply )
+{
+    struct horizon_obj_locator locator;
+    struct horizon_desktop_shm *desktop;
+
+    if (reply->type != HORIZON_MSG_HOOK_LL || reply->msg != HORIZON_WH_MOUSE_LL) return;
+    if (!(desktop = horizon_server_desktop_shared_locked( &locator ))) return;
+    reply->x += desktop->cursor.x;
+    reply->y += desktop->cursor.y;
+}
+
 static int horizon_server_posted_window_is_descendant( void *ctx, unsigned int child, unsigned int ancestor )
 {
     (void)ctx;
@@ -10965,6 +11686,7 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
         reply.y = queue->sent->y;
         reply.time = queue->sent->time;
         reply.total = queue->sent->data_size;
+        horizon_server_hook_ll_point_locked( &reply );
         if (queue->sent->data_size > request->header.reply_size)
             reply.header.error = HORIZON_STATUS_BUFFER_OVERFLOW;
         else
@@ -11076,6 +11798,8 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
     {
         for (window = horizon_windows; window; window = window->next)
         {
+            struct horizon_user_window *stop = NULL;
+
             if (window->tid != connection->tid || !(window->style & HORIZON_WS_VISIBLE)) continue;
             if (!window->has_update_rect && !window->has_internal_paint) continue;
             if (request->get_win)
@@ -11083,7 +11807,15 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
                 for (parent = window; parent && parent->handle != request->get_win; )
                     parent = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL;
                 if (!parent) continue;
+                stop = horizon_server_find_window_locked( parent->parent );
             }
+            for (parent = horizon_server_find_window_locked( window->parent ); parent && parent != stop;
+                 parent = horizon_server_find_window_locked( parent->parent ))
+            {
+                if ((parent->style & HORIZON_WS_VISIBLE) && parent->tid == connection->tid &&
+                    (parent->has_update_rect || parent->has_internal_paint)) break;
+            }
+            if (parent && parent != stop) continue;
             reply.win = window->handle;
             reply.msg = HORIZON_WM_PAINT;
             reply.type = HORIZON_MSG_POSTED;
@@ -16796,6 +17528,15 @@ static void *horizon_server_thread( void *param )
         case HORIZON_REQ_SET_OBJECT_PERMANENCE:
             status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_SUCCESS );
             break;
+        case HORIZON_REQ_READ_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_READ );
+            break;
+        case HORIZON_REQ_WRITE_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_WRITE );
+            break;
+        case HORIZON_REQ_GET_PROCESS_INFO:
+            status = horizon_server_handle_get_process_info( connection, message );
+            break;
         case HORIZON_REQ_OPEN_PROCESS:
             status = horizon_server_handle_open_process( connection, message );
             break;
@@ -17222,6 +17963,14 @@ static void *horizon_server_thread( void *param )
             break;
         case HORIZON_REQ_GET_KEY_STATE:
             status = horizon_server_handle_get_key_state( connection, message );
+            break;
+        case HORIZON_REQ_SET_HOOK:
+        case HORIZON_REQ_REMOVE_HOOK:
+        case HORIZON_REQ_START_HOOK_CHAIN:
+        case HORIZON_REQ_FINISH_HOOK_CHAIN:
+        case HORIZON_REQ_GET_HOOK_INFO:
+            status = horizon_server_handle_window_hook( connection, message, header->req, request_data,
+                                                        header->request_size );
             break;
         default:
         {
