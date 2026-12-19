@@ -87,9 +87,12 @@ int main(void)
     check( root, 1, 0x014c, "", "", 0, 0 );
     dll( root, "dxvk-sarek64/versions/1.13.0", "d3d9.dll", 0x8664 );
     dll( root, "dxvk-gplasync64/versions/3.1.1-1", "d3d9.dll", 0x8664 );
+    dll( root, "dxvk-switch64/versions/1.0.0", "d3d9.dll", 0x8664 );
     check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "", "1.13.0", 1, 0 );
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x8664, "", "3.1.1-1", 1, 0 );
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x014c, "", "", 0, 0 );
+    check_source( root, 0, DXVK_SOURCE_SWITCH, 0x8664, "", "1.0.0", 1, 0 );
+    check_source( root, 0, DXVK_SOURCE_SWITCH, 0x014c, "", "", 0, 0 );
 
     {
         static const char official[] = "[{\"tag_name\":\"v3.1.1\",\"draft\":false,\"prerelease\":false,"
@@ -102,6 +105,13 @@ int main(void)
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.zip\",\"direct_asset_url\":\"https://gitlab.com/Ph42oN/dxvk-gplasync/zip\"},"
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.tar.gz\","
             "\"direct_asset_url\":\"https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/releases/dxvk-gplasync-v3.1.1-1.tar.gz\"}]}}]";
+        static const char sw[] = "["
+            "{\"tag_name\":\"v2640-perf-2\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"autorun-v2640-perf-2.zip\","
+            "\"browser_download_url\":\"https://github.com/ipungsx/autorunFORK/releases/download/v2640-perf-2/autorun-v2640-perf-2.zip\"}]},"
+            "{\"tag_name\":\"dxvk-switch-1.0.0\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"dxvk-switch-1.0.0.tar.gz\","
+            "\"browser_download_url\":\"https://github.com/ipungsx/autorunFORK/releases/download/dxvk-switch-1.0.0/dxvk-switch-1.0.0.tar.gz\"}]}]";
         int seen = 0;
 
         assert( parse_release_page( &dxvk_backend, (const unsigned char *)official, strlen(official), readback, 4, &seen ) == 1 );
@@ -112,6 +122,9 @@ int main(void)
         seen = 0;
         assert( parse_release_page( &gplasync_backend, (const unsigned char *)gitlab, strlen(gitlab), readback, 4, &seen ) == 1 );
         assert( seen == 1 && !strcmp( readback[0].version, "3.1.1-1" ) );
+        seen = 0;
+        assert( parse_release_page( &switch_backend, (const unsigned char *)sw, strlen(sw), readback, 4, &seen ) == 1 );
+        assert( seen == 2 && !strcmp( readback[0].version, "1.0.0" ) );
     }
 
     assert( dxvk_release_catalog( DXVK_SOURCE_OFFICIAL, root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
@@ -127,6 +140,7 @@ int main(void)
     assert( count == 2 && !strcmp( readback[1].version, "2.7.1" ) );
     assert( dxvk_release_catalog( DXVK_SOURCE_SAREK, root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
     assert( dxvk_release_catalog( DXVK_SOURCE_GPLASYNC, root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
+    assert( dxvk_release_catalog( DXVK_SOURCE_SWITCH, root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
     assert( vkd3d_release_catalog( root, readback, 4, &count, 1, NULL, NULL ) == DXVK_NOT_FOUND );
     for (int i = 0; i < 2; i++)
         if (archives[i])

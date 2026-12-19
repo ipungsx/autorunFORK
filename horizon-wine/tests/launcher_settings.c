@@ -131,7 +131,16 @@ static void test_settings( const char *dir )
     launcher_settings_read( &kv, &settings );
     assert( settings.d3d == LAUNCHER_D3D_DXVK && settings.dxvk_source == DXVK_SOURCE_SAREK &&
             !strcmp( settings.dxvk_version, "1.13.0" ) );
+    load_text( &kv, "dxvk-source=switch\ndxvk-version=1.0.0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.d3d == LAUNCHER_D3D_DXVK && settings.dxvk_source == DXVK_SOURCE_SWITCH &&
+            !strcmp( settings.dxvk_version, "1.0.0" ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "dxvk-source=switch\n" ) );
     load_text( &kv, "d3d=dxvk+vkd3d\ndxvk-source=sarek\ndxvk-version=1.13.0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.d3d == LAUNCHER_D3D_DXVK_VKD3D && settings.dxvk_source == DXVK_SOURCE_OFFICIAL &&
+            !settings.dxvk_version[0] );
+    load_text( &kv, "d3d=dxvk+vkd3d\ndxvk-source=switch\ndxvk-version=1.0.0\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.d3d == LAUNCHER_D3D_DXVK_VKD3D && settings.dxvk_source == DXVK_SOURCE_OFFICIAL &&
             !settings.dxvk_version[0] );
@@ -146,11 +155,14 @@ static void test_settings( const char *dir )
     assert( !launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_OFFICIAL, "2.0" ) &&
             launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_OFFICIAL, "2.1" ) &&
             launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_GPLASYNC, "3.0-1" ) &&
-            !launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_SAREK, "3.0" ) );
+            !launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_SAREK, "3.0" ) &&
+            !launcher_dxvk_vkd3d_compatible( DXVK_SOURCE_SWITCH, "1.0.0" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x014c, DXVK_SOURCE_OFFICIAL ), "dxvk" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x8664, DXVK_SOURCE_OFFICIAL ), "dxvk64" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x014c, DXVK_SOURCE_SAREK ), "dxvk-sarek" ) );
     assert( !strcmp( launcher_dxvk_directory( 0x8664, DXVK_SOURCE_GPLASYNC ), "dxvk-gplasync64" ) );
+    assert( !strcmp( launcher_dxvk_directory( 0x014c, DXVK_SOURCE_SWITCH ), "dxvk-switch" ) );
+    assert( !strcmp( launcher_dxvk_directory( 0x8664, DXVK_SOURCE_SWITCH ), "dxvk-switch64" ) );
     assert( !launcher_dxvk_directory( 0xaa64, DXVK_SOURCE_OFFICIAL ) &&
             !launcher_dxvk_directory( 0, DXVK_SOURCE_OFFICIAL ) );
     assert( LAUNCHER_HUD_COUNT == 4 );

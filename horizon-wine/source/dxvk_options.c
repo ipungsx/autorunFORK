@@ -459,6 +459,7 @@ unsigned int dxvk_options_version( enum dxvk_source source, const char *text )
     }
     if (*p || !part[0]) return 0;
     version = part[0] * 10000 + part[1] * 100 + part[2];
+    if (source == DXVK_SOURCE_SWITCH) return version >= 10000 ? 11300 : 0;
     if (source == DXVK_SOURCE_SAREK) return version <= 11300 ? version : 0;
     if (source == DXVK_SOURCE_GPLASYNC && version < 20100) return 0;
     return version <= 30101 ? version : 0;
@@ -470,7 +471,7 @@ int dxvk_option_supported( const struct dxvk_option *option, enum dxvk_source so
 
     if (!version || source < 0 || source >= DXVK_SOURCE_COUNT ||
         (option->gpl_only && source != DXVK_SOURCE_GPLASYNC)) return 0;
-    range = source == DXVK_SOURCE_SAREK && version >= 11003 ? &option->sarek : &option->official;
+    range = (source == DXVK_SOURCE_SAREK || source == DXVK_SOURCE_SWITCH) && version >= 11003 ? &option->sarek : &option->official;
     return range->first && version >= range->first && (!range->end || version < range->end);
 }
 
@@ -490,7 +491,7 @@ const char *dxvk_option_default( const struct dxvk_option *option, enum dxvk_sou
     if (hud && !strcmp( option->name, "dxvk.enableDescriptorBuffer" )) return "False / HUD";
     if (source == DXVK_SOURCE_GPLASYNC && version >= 20600 &&
         !strcmp( option->name, "dxvk.gplAsyncCache" )) return "True";
-    if (source != DXVK_SOURCE_SAREK && version == 10903 &&
+    if (source != DXVK_SOURCE_SAREK && source != DXVK_SOURCE_SWITCH && version == 10903 &&
         !strcmp( option->name, "d3d9.floatEmulation" )) return "True";
     return option->default_value;
 }

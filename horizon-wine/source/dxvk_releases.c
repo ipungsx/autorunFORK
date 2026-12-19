@@ -63,8 +63,12 @@ static const struct release_backend gplasync_backend = {
     "dxvk-gplasync", "43488626", "https://gitlab.com/Ph42oN/dxvk-gplasync/", "dxvk-gplasync", "gz",
     "dxvk-gplasync", "dxvk-gplasync64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 1
 };
+static const struct release_backend switch_backend = {
+    "dxvk-switch", "ipungsx/autorunFORK", "https://github.com/ipungsx/autorunFORK/", "dxvk-switch", "gz",
+    "dxvk-switch", "dxvk-switch64", sarek_dlls, sizeof(sarek_dlls) / sizeof(sarek_dlls[0]), 0
+};
 static const struct release_backend *const dxvk_backends[DXVK_SOURCE_COUNT] = {
-    &dxvk_backend, &sarek_backend, &gplasync_backend
+    &dxvk_backend, &sarek_backend, &gplasync_backend, &switch_backend
 };
 static const struct release_backend vkd3d_backend = {
     "vkd3d", "HansKristian-Work/vkd3d-proton", "https://github.com/HansKristian-Work/vkd3d-proton/",
@@ -301,6 +305,13 @@ static int asset_rank( const struct release_backend *backend, const char *name, 
         snprintf( expected, sizeof(expected), "dxvk-sarek-dyasync-v%s.tar.gz", version );
         return !strcmp( name, expected );
     }
+    if (backend == &switch_backend)
+    {
+        snprintf( expected, sizeof(expected), "dxvk-switch-%s.tar.gz", version );
+        if (!strcmp( name, expected )) return 2;
+        snprintf( expected, sizeof(expected), "dxvk-switch-v%s.tar.gz", version );
+        return !strcmp( name, expected );
+    }
     snprintf( expected, sizeof(expected), "%s-%s%s.tar.%s", backend->asset,
               backend->gitlab ? "v" : "", version, backend->extension );
     return !strcmp( name, expected );
@@ -328,6 +339,11 @@ static int parse_release_page( const struct release_backend *backend, const unsi
             (!backend->gitlab && (!json_boolean( json_field( object, object_end, "draft" ), object_end, &draft ) || draft)))
             continue;
         json_boolean( json_field( object, object_end, "prerelease" ), object_end, &release.prerelease );
+        if (backend == &switch_backend)
+        {
+            if (strncmp( tag, "dxvk-switch-", 12 )) continue;
+            memmove( tag, tag + 12, strlen( tag + 12 ) + 1 );
+        }
         if (tag[0] == 'v' || tag[0] == 'V') memmove( tag, tag + 1, strlen( tag ) );
         if (!launcher_dxvk_version_valid( tag )) continue;
         memcpy( release.version, tag, strlen( tag ) + 1 );

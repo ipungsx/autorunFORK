@@ -22,6 +22,7 @@ static void versions(void)
     assert( dxvk_options_version( DXVK_SOURCE_OFFICIAL, "v3.1.1" ) == 30101 );
     assert( dxvk_options_version( DXVK_SOURCE_GPLASYNC, "2.7.1-1" ) == 20701 );
     assert( dxvk_options_version( DXVK_SOURCE_SAREK, "1.10.3-20230507" ) == 11003 );
+    assert( dxvk_options_version( DXVK_SOURCE_SWITCH, "1.0.0" ) == 11300 );
     assert( !dxvk_options_version( DXVK_SOURCE_OFFICIAL, "3.2" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "2.0" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_GPLASYNC, "2.0-1" ) );
@@ -34,14 +35,17 @@ static void versions(void)
     assert( find( "dxvk.enableStateCache", DXVK_SOURCE_OFFICIAL, "2.6.2" ) );
     assert( !find( "dxvk.enableStateCache", DXVK_SOURCE_OFFICIAL, "2.7" ) );
     assert( find( "dxvk.enableStateCache", DXVK_SOURCE_SAREK, "1.13.0" ) );
+    assert( find( "dxvk.enableStateCache", DXVK_SOURCE_SWITCH, "1.0.0" ) );
     assert( find( "dxvk.enableGraphicsPipelineLibrary", DXVK_SOURCE_OFFICIAL, "2.0" ) );
     assert( !find( "dxvk.enableGraphicsPipelineLibrary", DXVK_SOURCE_SAREK, "1.13.0" ) );
     assert( !find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.12.0" ) );
     assert( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.13.0" ) );
+    assert( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SWITCH, "1.0.0" ) );
     assert( find( "dxvk.enableDyasync", DXVK_SOURCE_SAREK, "1.12.0" ) );
     assert( !find( "dxvk.enableDyasync", DXVK_SOURCE_SAREK, "1.13.0" ) );
     assert( !find( "dxvk.shaderCompilationMethod", DXVK_SOURCE_SAREK, "1.12.0" ) );
     assert( find( "dxvk.shaderCompilationMethod", DXVK_SOURCE_SAREK, "1.13.0" ) );
+    assert( find( "dxvk.shaderCompilationMethod", DXVK_SOURCE_SWITCH, "1.0.0" ) );
     assert( find( "dxvk.gplAsyncCache", DXVK_SOURCE_GPLASYNC, "2.6-1" ) );
     assert( !find( "dxvk.gplAsyncCache", DXVK_SOURCE_GPLASYNC, "2.7-1" ) );
     assert( !find( "dxvk.gplAsyncCache", DXVK_SOURCE_OFFICIAL, "2.6" ) );

@@ -26,7 +26,7 @@ struct launcher_graphics
 };
 
 static const char *const source_names[DXVK_SOURCE_COUNT] =
-    { "Official DXVK", "DXVK Sarek", "DXVK Async" };
+    { "Official DXVK", "DXVK Sarek", "DXVK Async", "DXVK Switch" };
 
 static const char *backend_name( int vkd3d, enum dxvk_source source )
 {
@@ -279,7 +279,7 @@ int launcher_graphics_select( struct launcher_graphics *g, const struct ui_list 
     {
         for (i = 0; i < DXVK_SOURCE_COUNT; i++)
         {
-            if (combined && i == DXVK_SOURCE_SAREK) continue;
+            if (combined && (i == DXVK_SOURCE_SAREK || i == DXVK_SOURCE_SWITCH)) continue;
             source_ids[count] = i;
             snprintf( sources[count].label, sizeof(sources[count].label), "%s", source_names[i] );
             if ((enum dxvk_source)i == *source) selected = count;
@@ -336,7 +336,7 @@ static int ensure_backend( struct launcher_graphics *g, unsigned short machine, 
 
     if (!vkd3d && combined)
     {
-        if (source == DXVK_SOURCE_SAREK) return 0;
+        if (source == DXVK_SOURCE_SAREK || source == DXVK_SOURCE_SWITCH) return 0;
         if (version[0] && !launcher_dxvk_vkd3d_compatible( source, version )) version[0] = 0;
     }
     resolve_version( g, machine, vkd3d, source, version, &selected );

@@ -278,7 +278,8 @@ static inline const char *launcher_dxvk_directory( unsigned short machine, enum 
     {
         { "dxvk", "dxvk64" },
         { "dxvk-sarek", "dxvk-sarek64" },
-        { "dxvk-gplasync", "dxvk-gplasync64" }
+        { "dxvk-gplasync", "dxvk-gplasync64" },
+        { "dxvk-switch", "dxvk-switch64" }
     };
 
     if (source < 0 || source >= DXVK_SOURCE_COUNT) return NULL;
@@ -421,6 +422,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     {
         if (!strcasecmp( value, "sarek" )) settings->dxvk_source = DXVK_SOURCE_SAREK;
         else if (!strcasecmp( value, "gplasync" )) settings->dxvk_source = DXVK_SOURCE_GPLASYNC;
+        else if (!strcasecmp( value, "switch" )) settings->dxvk_source = DXVK_SOURCE_SWITCH;
     }
     settings->vkd3d_version[0] = 0;
     if (launcher_kv_get( kv, "vkd3d-version", value, sizeof(value) ) && launcher_dxvk_version_valid( value ))
@@ -429,7 +431,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "dxvk-version", value, sizeof(value) ) && launcher_dxvk_version_valid( value ))
         memcpy( settings->dxvk_version, value, strlen( value ) + 1 );
     if (settings->d3d == LAUNCHER_D3D_DXVK_VKD3D &&
-        (settings->dxvk_source == DXVK_SOURCE_SAREK ||
+        (settings->dxvk_source == DXVK_SOURCE_SAREK || settings->dxvk_source == DXVK_SOURCE_SWITCH ||
          (settings->dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( settings->dxvk_source,
                                                                           settings->dxvk_version ))))
     {
@@ -495,7 +497,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "d3d", settings->d3d == LAUNCHER_D3D_WINE ? "wine" :
                             settings->d3d == LAUNCHER_D3D_DXVK_VKD3D ? "dxvk+vkd3d" : NULL ) &&
            launcher_kv_set( kv, "dxvk-source", settings->dxvk_source == DXVK_SOURCE_SAREK ? "sarek" :
-                            settings->dxvk_source == DXVK_SOURCE_GPLASYNC ? "gplasync" : NULL ) &&
+                            settings->dxvk_source == DXVK_SOURCE_GPLASYNC ? "gplasync" :
+                            settings->dxvk_source == DXVK_SOURCE_SWITCH ? "switch" : NULL ) &&
            launcher_kv_set( kv, "vkd3d-version", settings->vkd3d_version[0] ? settings->vkd3d_version : NULL ) &&
            launcher_kv_set( kv, "dxvk-version", settings->dxvk_version[0] ? settings->dxvk_version : NULL ) &&
            launcher_kv_set( kv, "dxvk-hud", settings->dxvk_hud ? launcher_hud_values[settings->dxvk_hud] : NULL ) &&

@@ -2035,17 +2035,20 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
         return 0;
     }
     if (api && (p->settings.d3d != (api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D) ||
-                (api == 12 && p->settings.dxvk_source == DXVK_SOURCE_SAREK)))
+                (api == 12 && (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
+                               p->settings.dxvk_source == DXVK_SOURCE_SWITCH))))
     {
         p->settings.d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
-        if (api == 12 && p->settings.dxvk_source == DXVK_SOURCE_SAREK)
+        if (api == 12 && (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
+                          p->settings.dxvk_source == DXVK_SOURCE_SWITCH))
         {
             p->settings.dxvk_source = DXVK_SOURCE_OFFICIAL;
             p->settings.dxvk_version[0] = 0;
         }
         save_program_settings( l, p );
         if (p->settings.d3d != (api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D) ||
-            (api == 12 && p->settings.dxvk_source == DXVK_SOURCE_SAREK)) return 0;
+            (api == 12 && (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
+                           p->settings.dxvk_source == DXVK_SOURCE_SWITCH))) return 0;
     }
     if (p->settings.d3d != LAUNCHER_D3D_WINE && !prepare_program_graphics( l, p )) return 0;
     p->missing = 0;
@@ -2537,12 +2540,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 ADD_ROW( ROW_DXVK_VERSION, SECTION_GRAPHICS, "DXVK version",
                          p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ?
                          "Choose an Official or GPLAsync release, version 2.1 or newer." :
-                         "Choose an Official, Sarek or GPLAsync release." );
+                         "Choose an Official, Sarek, GPLAsync or Switch release." );
                 row->kind = UI_ROW_DROPDOWN;
                 row->download = !dxvk_ready;
                 snprintf( row->value, sizeof(row->value), "%s %s",
                           p->settings.dxvk_source == DXVK_SOURCE_SAREK ? "Sarek" :
-                          p->settings.dxvk_source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" : "Official",
+                          p->settings.dxvk_source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" :
+                          p->settings.dxvk_source == DXVK_SOURCE_SWITCH ? "Switch" : "Official",
                           !dxvk_ready ? "Not installed" : dxvk.version[0] ? dxvk.version : "Bundled" );
                 ADD_ROW( ROW_DXVK_HUD, SECTION_GRAPHICS, "DXVK HUD",
                          "FPS shows only the frame rate. Compact shows the DirectX version, FPS and frame times. "
@@ -2821,6 +2825,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             p->settings.d3d = selected;
             if (selected == LAUNCHER_D3D_DXVK_VKD3D &&
                 (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
+                 p->settings.dxvk_source == DXVK_SOURCE_SWITCH ||
                  (p->settings.dxvk_version[0] &&
                   !launcher_dxvk_vkd3d_compatible( p->settings.dxvk_source, p->settings.dxvk_version ))))
             {
