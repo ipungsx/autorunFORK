@@ -117,8 +117,7 @@ jobs:
             sh build.sh --jobs "$(nproc)"
           fi
 
-      - name: Build Windows Deko3D d3d9.dll bridge (full release only)
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.nro_only != 'true'
+      - name: Build Windows Deko3D d3d9.dll bridge
         run: |
           set -eu
           make -C horizon-wine/deko3d-d3d9
@@ -127,7 +126,6 @@ jobs:
           cp horizon-wine/deko3d-d3d9/build/x64/d3d9.dll horizon-wine/build-autorun/deko3d-pkg/drive_c/deko3d64/
           (cd horizon-wine/build-autorun/deko3d-pkg && zip -r ../deko3d-d3d9.zip drive_c)
           ls -lh horizon-wine/build-autorun/
-          sha256sum horizon-wine/build-autorun/autorun-*.zip horizon-wine/build-autorun/deko3d-d3d9.zip
 
       - name: Upload assets to GitHub Release
         env:
@@ -143,7 +141,9 @@ jobs:
             gh release create "$TAG" --title "Autorun Fork $TAG" --generate-notes
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.nro_only }}" = "true" ]; then
-            gh release upload "$TAG" --clobber horizon-wine/build-switch-amd64/wine-nx-runtime.nro
+            gh release upload "$TAG" --clobber \
+              horizon-wine/build-switch-amd64/wine-nx-runtime.nro \
+              horizon-wine/build-autorun/deko3d-d3d9.zip
           else
             gh release upload "$TAG" --clobber \
               horizon-wine/build-autorun/autorun-*.zip \
