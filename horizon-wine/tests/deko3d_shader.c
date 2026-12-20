@@ -45,6 +45,36 @@ int main( void )
     assert( strstr( glsl, "texture(s0, (v0.xyzw).xy)" ) );
     assert( strstr( glsl, "oC0.xyzw = (r0.xyzw * c[0].xyzw).xyzw;" ) );
 
-    puts( "deko3d_shader: D3D9 SM 3.0 vertex & pixel bytecode to GLSL 460 tests passed" );
+    /* SM 2.0 pixel shader: texld r0, t0, s0 ; mul oC0, r0, v0 ; end */
+    {
+        const uint32_t ps2[] = {
+            0xFFFF0200u,
+            (3u << 24) | 66u, dst_tok( 0, 0, 0xF ), src_tok( 3, 0, 0xE4 ), src_tok( 10, 0, 0xE4 ),
+            (3u << 24) | 5u,  dst_tok( 8, 0, 0xF ), src_tok( 0, 0, 0xE4 ), src_tok( 1, 0, 0xE4 ),
+            0x0000FFFFu
+        };
+        assert( deko3d_translate_d3d9_to_glsl( ps2, sizeof(ps2) / 4, glsl, sizeof(glsl), &info ) );
+        assert( strstr( glsl, "layout(location = 0) in vec4 t0;" ) );
+        assert( strstr( glsl, "layout(location = 8) in vec4 v0;" ) );
+        assert( strstr( glsl, "texture(s0, (t0.xyzw).xy)" ) );
+        assert( strstr( glsl, "oC0.xyzw = (r0.xyzw * v0.xyzw).xyzw;" ) );
+    }
+
+    /* SM 3.0 VS with dcl_position o0 and m4x4 o0, v0, c1 */
+    {
+        const uint32_t vs3[] = {
+            0xFFFE0300u,
+            (2u << 24) | 31u, 0x80000000u, dst_tok( 6, 0, 0xF ),
+            (3u << 24) | 20u, dst_tok( 6, 0, 0xF ), src_tok( 1, 0, 0xE4 ), src_tok( 2, 1, 0xE4 ),
+            0x0000FFFFu
+        };
+        assert( deko3d_translate_d3d9_to_glsl( vs3, sizeof(vs3) / 4, glsl, sizeof(glsl), &info ) );
+        assert( strstr( glsl, "layout(location = 8) out vec4 oD0;" ) );
+        assert( strstr( glsl, "dot(v0.xyzw, c[1])" ) );
+        assert( strstr( glsl, "dot(v0.xyzw, c[4])" ) );
+        assert( strstr( glsl, "gl_Position = o0;" ) );
+    }
+
+    puts( "deko3d_shader: D3D9 SM 2.0/3.0 vertex & pixel bytecode to GLSL 460 tests passed" );
     return 0;
 }

@@ -20,8 +20,10 @@ int main( void )
     FILE *file;
 
     assert( mkdtemp( root ) );
+    deko3d_backend_set_game_name( "sdmc:/games/Kung Fu Panda/game.exe" );
     assert( deko3d_backend_init( root ) );
     assert( deko3d_backend_status()->initialized == 1 );
+    assert( strstr( deko3d_backend_status()->cache_file, "Kung_Fu_Panda_game.bin" ) != NULL );
     assert( !deko3d_backend_payload_ready( root, 0x014c ) );
     assert( !deko3d_backend_payload_ready( root, 0x8664 ) );
 
@@ -42,11 +44,22 @@ int main( void )
     valid_dksh[3] = 'H';
     assert( deko3d_dksh_valid( valid_dksh, sizeof(valid_dksh) ) );
     assert( deko3d_shader_cache_store( root, hash, valid_dksh, sizeof(valid_dksh) ) );
+    assert( deko3d_shader_cache_store( root, hash ^ 1ULL, valid_dksh, sizeof(valid_dksh) ) );
 
     assert( deko3d_shader_cache_lookup( root, hash, &loaded, &loaded_size ) );
     assert( loaded && loaded_size == sizeof(valid_dksh) );
     assert( !memcmp( loaded, valid_dksh, sizeof(valid_dksh) ) );
     assert( deko3d_backend_status()->cache_hits == 1 );
+    free( loaded );
+
+    /* Verify single .bin file persists across shutdown + re-init */
+    deko3d_backend_shutdown();
+    assert( deko3d_backend_status()->initialized == 0 );
+    assert( deko3d_backend_init( root ) );
+    loaded = NULL; loaded_size = 0;
+    assert( deko3d_shader_cache_lookup( root, hash ^ 1ULL, &loaded, &loaded_size ) );
+    assert( loaded && loaded_size == sizeof(valid_dksh) );
+    assert( !memcmp( loaded, valid_dksh, sizeof(valid_dksh) ) );
     free( loaded );
 
     snprintf( path, sizeof(path), "%s/drive_c", root );
@@ -62,6 +75,6 @@ int main( void )
 
     deko3d_backend_shutdown();
     assert( deko3d_backend_status()->initialized == 0 );
-    puts( "deko3d_backend: shader cache and lifecycle tests passed" );
+    puts( "deko3d_backend: single .bin shader cache and lifecycle tests passed" );
     return 0;
 }

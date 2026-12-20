@@ -317,13 +317,40 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
                     {
                         char cache_path[832];
                         int first_compile = (loading_stats.compiled == 0 && loading_stats.failed == 0);
+                        int compiled_ok = 0;
                         loading_stats.current_is_pixel = (params->stage == NX_DEKO3D_STAGE_PIXEL);
                         loading_stats.current_hash = hash;
                         loading_stats.tick++;
                         deko3d_backend_show_loading( &loading_stats, first_compile );
                         if (deko3d_shader_cache_path( root, hash, cache_path, sizeof(cache_path) ) &&
-                            deko3d_compile_glsl_to_dksh( params->stage == NX_DEKO3D_STAGE_PIXEL, glsl, cache_path ) &&
-                            deko3d_shader_cache_lookup( root, hash, &cached, &cached_size ))
+                            deko3d_compile_glsl_to_dksh( params->stage == NX_DEKO3D_STAGE_PIXEL, glsl, cache_path ))
+                        {
+                            FILE *f = fopen( cache_path, "rb" );
+                            if (f)
+                            {
+                                long len;
+                                if (!fseek( f, 0, SEEK_END ) && (len = ftell( f )) >= (long)DEKO3D_DKSH_MIN_SIZE &&
+                                    len <= 16 * 1024 * 1024 && !fseek( f, 0, SEEK_SET ))
+                                {
+                                    void *buf = malloc( (size_t)len );
+                                    if (buf && fread( buf, 1, (size_t)len, f ) == (size_t)len &&
+                                        deko3d_dksh_valid( buf, (size_t)len ))
+                                    {
+                                        deko3d_shader_cache_store( root, hash, buf, (size_t)len );
+                                        cached = buf;
+                                        cached_size = (size_t)len;
+                                        compiled_ok = 1;
+                                    }
+                                    else
+                                    {
+                                        free( buf );
+                                    }
+                                }
+                                fclose( f );
+                            }
+                            remove( cache_path );
+                        }
+                        if (compiled_ok)
                         {
                             params->dksh_compiled = 1;
                             loading_stats.compiled++;
@@ -495,6 +522,22 @@ static NTSTATUS nx_deko3d_update_buffer_unix( void *args )
     }
     memcpy( (unsigned char *)buf->data + params->offset, (const void *)(uintptr_t)params->data_ptr, params->size );
     deko3d_backend_upload_buffer( params->buffer_id, buf->data, buf->size, &buf->gpu_addr );
+    if (buf->gpu_addr)
+    {
+        struct deko3d_device_slot *dev = get_device_locked( params->device_id );
+        if (dev)
+        {
+            uint32_t s;
+            for (s = 0; s < NX_DEKO3D_MAX_STREAMS; s++)
+            {
+                if (dev->streams[s].buffer_id == params->buffer_id && dev->streams[s].offset < buf->size)
+                    deko3d_backend_bind_vbo( s, buf->gpu_addr + dev->streams[s].offset,
+                                             buf->size - dev->streams[s].offset, dev->streams[s].stride );
+            }
+            if (dev->index_buffer_id == params->buffer_id)
+                deko3d_backend_bind_ibo( buf->gpu_addr, buf->format == 102 );
+        }
+    }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }

@@ -83,8 +83,186 @@ static int deko_has_ibo;
 static uint32_t deko_draws_submitted;
 static uint32_t deko_draws_skipped;
 static DkDepthStencilState deko_ds_state;
-static int deko_ds_initialized;
+static DkColorState deko_color_state;
+static DkBlendState deko_blend_state;
+static DkRasterizerState deko_rast_state;
+static int deko_state_initialized;
+static int deko_alpha_test_enable;
+static uint32_t deko_alpha_func;
+static float deko_alpha_ref;
+static int deko_sep_alpha_blend;
 #endif
+
+#define DEKO3D_PACK_MAGIC   0x43534B44u /* "DKSC" */
+#define DEKO3D_PACK_VERSION 1u
+
+struct deko3d_pack_entry
+{
+    uint64_t hash;
+    uint64_t offset;
+    uint32_t size;
+};
+
+struct deko3d_pack_index
+{
+    char path[832];
+    int loaded;
+    struct deko3d_pack_entry *entries;
+    size_t count;
+    size_t cap;
+};
+
+static char deko_game_name[128] = "default";
+static struct deko3d_pack_index deko_pack;
+
+static void pack_reset( void )
+{
+    free( deko_pack.entries );
+    memset( &deko_pack, 0, sizeof(deko_pack) );
+}
+
+static int pack_append_entry( uint64_t hash, uint64_t offset, uint32_t size )
+{
+    if (deko_pack.count >= deko_pack.cap)
+    {
+        size_t new_cap = deko_pack.cap ? deko_pack.cap * 2u : 128u;
+        struct deko3d_pack_entry *grown = realloc( deko_pack.entries, new_cap * sizeof(*grown) );
+        if (!grown) return 0;
+        deko_pack.entries = grown;
+        deko_pack.cap = new_cap;
+    }
+    deko_pack.entries[deko_pack.count].hash = hash;
+    deko_pack.entries[deko_pack.count].offset = offset;
+    deko_pack.entries[deko_pack.count].size = size;
+    deko_pack.count++;
+    return 1;
+}
+
+static const struct deko3d_pack_entry *pack_find_entry( uint64_t hash )
+{
+    size_t i;
+    for (i = 0; i < deko_pack.count; i++)
+        if (deko_pack.entries[i].hash == hash)
+            return &deko_pack.entries[i];
+    return NULL;
+}
+
+static void pack_ensure_loaded( const char *pack_path )
+{
+    FILE *f;
+    uint32_t hdr[4];
+    long file_size;
+
+    if (!pack_path || !pack_path[0]) return;
+    if (deko_pack.loaded && !strcmp( deko_pack.path, pack_path )) return;
+
+    pack_reset();
+    snprintf( deko_pack.path, sizeof(deko_pack.path), "%s", pack_path );
+    deko_pack.loaded = 1;
+
+    f = fopen( pack_path, "rb" );
+    if (!f) return;
+    if (fseek( f, 0, SEEK_END ) || (file_size = ftell( f )) < 16 || fseek( f, 0, SEEK_SET ))
+    {
+        fclose( f );
+        return;
+    }
+    if (fread( hdr, sizeof(uint32_t), 4, f ) != 4 ||
+        hdr[0] != DEKO3D_PACK_MAGIC || hdr[1] != DEKO3D_PACK_VERSION)
+    {
+        fclose( f );
+        return;
+    }
+    while (1)
+    {
+        uint64_t hash = 0;
+        uint32_t rec[2];
+        long data_off;
+
+        if (fread( &hash, sizeof(hash), 1, f ) != 1 ||
+            fread( rec, sizeof(uint32_t), 2, f ) != 2)
+            break;
+        data_off = ftell( f );
+        if (data_off < 0 || rec[0] < DEKO3D_DKSH_MIN_SIZE || rec[0] > 16u * 1024u * 1024u ||
+            rec[1] != DEKO3D_DKSH_MAGIC || (uint64_t)data_off + (uint64_t)rec[0] > (uint64_t)file_size)
+            break;
+        if (!pack_find_entry( hash ))
+            pack_append_entry( hash, (uint64_t)data_off, rec[0] );
+        if (fseek( f, (long)rec[0], SEEK_CUR )) break;
+    }
+    fclose( f );
+}
+
+static void sanitize_token( const char *src, size_t len, char *out, size_t out_size )
+{
+    size_t i, j = 0;
+    for (i = 0; i < len && j + 1 < out_size; i++)
+    {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-')
+            out[j++] = (char)c;
+        else if (c == ' ' || c == '.')
+        {
+            if (j > 0 && out[j - 1] != '_') out[j++] = '_';
+        }
+    }
+    while (j > 0 && out[j - 1] == '_') j--;
+    out[j] = 0;
+}
+
+static int is_generic_exe_stem( const char *stem )
+{
+    static const char *const generic[] = {
+        "game", "launcher", "main", "start", "app", "client", "bin", "run"
+    };
+    size_t i;
+    for (i = 0; i < sizeof(generic) / sizeof(generic[0]); i++)
+    {
+        const char *a = stem, *b = generic[i];
+        while (*a && *b)
+        {
+            char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+            if (ca != *b) break;
+            a++; b++;
+        }
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+
+void deko3d_backend_set_game_name( const char *target_path )
+{
+    const char *base, *dot, *slash1 = NULL, *slash2 = NULL, *p;
+    char stem[64] = "", parent[64] = "";
+
+    if (!target_path || !target_path[0])
+    {
+        snprintf( deko_game_name, sizeof(deko_game_name), "default" );
+        return;
+    }
+    for (p = target_path; *p; p++)
+    {
+        if (*p == '/' || *p == '\\')
+        {
+            slash2 = slash1;
+            slash1 = p;
+        }
+    }
+    base = slash1 ? slash1 + 1 : target_path;
+    dot = strrchr( base, '.' );
+    sanitize_token( base, dot ? (size_t)(dot - base) : strlen( base ), stem, sizeof(stem) );
+    if (!stem[0]) snprintf( stem, sizeof(stem), "default" );
+
+    if (is_generic_exe_stem( stem ) && slash1 && slash2 && slash1 > slash2 + 1)
+    {
+        sanitize_token( slash2 + 1, (size_t)(slash1 - (slash2 + 1)), parent, sizeof(parent) );
+    }
+    if (parent[0])
+        snprintf( deko_game_name, sizeof(deko_game_name), "%s_%s", parent, stem );
+    else
+        snprintf( deko_game_name, sizeof(deko_game_name), "%s", stem );
+}
 
 static int make_directory( const char *path )
 {
@@ -120,7 +298,7 @@ int deko3d_backend_available( void )
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size )
 {
     const unsigned char *bytes = (const unsigned char *)bytecode;
-    uint64_t hash = 14695981039346656037ULL ^ 0x0200000000000000ULL;
+    uint64_t hash = 14695981039346656037ULL ^ 0x0300000000000000ULL;
     size_t i;
 
     if (!bytes || !size) return 0;
@@ -145,66 +323,117 @@ int deko3d_dksh_valid( const void *data, size_t size )
     return magic == DEKO3D_DKSH_MAGIC;
 }
 
+int deko3d_shader_cache_pack_path( const char *runtime_dir, char *out, size_t out_size )
+{
+    int length;
+
+    if (!runtime_dir || !runtime_dir[0] || !out || !out_size) return 0;
+    length = snprintf( out, out_size, "%s/cache/deko3d/%s.bin",
+                       runtime_dir, deko_game_name[0] ? deko_game_name : "default" );
+    return length > 0 && (size_t)length < out_size;
+}
+
 int deko3d_shader_cache_path( const char *runtime_dir, uint64_t hash, char *out, size_t out_size )
 {
     int length;
 
     if (!runtime_dir || !runtime_dir[0] || !hash || !out || !out_size) return 0;
-    length = snprintf( out, out_size, "%s/cache/deko3d/%016llx.dksh",
+    length = snprintf( out, out_size, "%s/cache/deko3d/_tmp_%016llx.dksh",
                        runtime_dir, (unsigned long long)hash );
     return length > 0 && (size_t)length < out_size;
 }
 
 int deko3d_shader_cache_store( const char *runtime_dir, uint64_t hash, const void *dksh_data, size_t dksh_size )
 {
-    char folder[768], path[832], temp[840];
+    char folder[768], pack_path[832];
     FILE *file;
-    int ok;
+    uint32_t rec[2];
+    long data_off;
+    int ok = 0;
 
-    if (!deko3d_dksh_valid( dksh_data, dksh_size )) return 0;
+    if (!hash || !deko3d_dksh_valid( dksh_data, dksh_size ) || dksh_size > 16u * 1024u * 1024u)
+        return 0;
     if ((size_t)snprintf( folder, sizeof(folder), "%s/cache/deko3d", runtime_dir ) >= sizeof(folder) ||
         !make_directories( folder ) ||
-        !deko3d_shader_cache_path( runtime_dir, hash, path, sizeof(path) ) ||
-        (size_t)snprintf( temp, sizeof(temp), "%s.new", path ) >= sizeof(temp))
+        !deko3d_shader_cache_pack_path( runtime_dir, pack_path, sizeof(pack_path) ))
         return 0;
-    if (!(file = fopen( temp, "wb" ))) return 0;
-    ok = fwrite( dksh_data, 1, dksh_size, file ) == dksh_size && !fflush( file );
-    if (fclose( file )) ok = 0;
-    if (ok) remove( path );
-    if (!ok || rename( temp, path ))
+
+    pack_ensure_loaded( pack_path );
+    if (pack_find_entry( hash )) return 1;
+
+    file = fopen( pack_path, "r+b" );
+    if (!file)
     {
-        remove( temp );
-        return 0;
+        uint32_t hdr[4] = { DEKO3D_PACK_MAGIC, DEKO3D_PACK_VERSION, 0u, 0u };
+        file = fopen( pack_path, "wb" );
+        if (!file) return 0;
+        if (fwrite( hdr, sizeof(uint32_t), 4, file ) != 4)
+        {
+            fclose( file );
+            remove( pack_path );
+            return 0;
+        }
     }
-    return 1;
+    else
+    {
+        if (fseek( file, 0, SEEK_END ))
+        {
+            fclose( file );
+            return 0;
+        }
+    }
+
+    rec[0] = (uint32_t)dksh_size;
+    rec[1] = DEKO3D_DKSH_MAGIC;
+    if (fwrite( &hash, sizeof(hash), 1, file ) == 1 &&
+        fwrite( rec, sizeof(uint32_t), 2, file ) == 2)
+    {
+        data_off = ftell( file );
+        if (data_off >= 16 &&
+            fwrite( dksh_data, 1, dksh_size, file ) == dksh_size &&
+            !fflush( file ))
+        {
+            ok = 1;
+        }
+    }
+    if (fclose( file )) ok = 0;
+    if (ok) pack_append_entry( hash, (uint64_t)data_off, (uint32_t)dksh_size );
+    return ok;
 }
 
 int deko3d_shader_cache_lookup( const char *runtime_dir, uint64_t hash, void **out_data, size_t *out_size )
 {
-    char path[832];
+    char pack_path[832];
+    const struct deko3d_pack_entry *entry;
     FILE *file;
-    long length;
     void *buffer;
 
     if (!out_data || !out_size) return 0;
     *out_data = NULL;
     *out_size = 0;
-    if (!deko3d_shader_cache_path( runtime_dir, hash, path, sizeof(path) ) ||
-        !(file = fopen( path, "rb" )))
+    if (!hash || !deko3d_shader_cache_pack_path( runtime_dir, pack_path, sizeof(pack_path) ))
     {
         backend_state.cache_misses++;
         return 0;
     }
-    if (fseek( file, 0, SEEK_END ) || (length = ftell( file )) < (long)DEKO3D_DKSH_MIN_SIZE ||
-        length > 16 * 1024 * 1024 || fseek( file, 0, SEEK_SET ) ||
-        !(buffer = malloc( (size_t)length )))
+
+    pack_ensure_loaded( pack_path );
+    entry = pack_find_entry( hash );
+    if (!entry || entry->size < DEKO3D_DKSH_MIN_SIZE)
     {
-        fclose( file );
         backend_state.cache_misses++;
         return 0;
     }
-    if (fread( buffer, 1, (size_t)length, file ) != (size_t)length ||
-        !deko3d_dksh_valid( buffer, (size_t)length ))
+    file = fopen( pack_path, "rb" );
+    if (!file)
+    {
+        backend_state.cache_misses++;
+        return 0;
+    }
+    buffer = malloc( entry->size );
+    if (!buffer || fseek( file, (long)entry->offset, SEEK_SET ) ||
+        fread( buffer, 1, entry->size, file ) != entry->size ||
+        !deko3d_dksh_valid( buffer, entry->size ))
     {
         fclose( file );
         free( buffer );
@@ -213,7 +442,7 @@ int deko3d_shader_cache_lookup( const char *runtime_dir, uint64_t hash, void **o
     }
     fclose( file );
     *out_data = buffer;
-    *out_size = (size_t)length;
+    *out_size = entry->size;
     backend_state.cache_hits++;
     return 1;
 }
@@ -352,6 +581,52 @@ void deko3d_backend_destroy_swapchain( void )
     backend_state.swapchain_ready = 0;
 }
 
+#ifdef WINE_NX_DEKO3D
+static void deko_init_render_states( void )
+{
+    if (deko_state_initialized) return;
+    dkDepthStencilStateDefaults( &deko_ds_state );
+    deko_ds_state.depthTestEnable = false;
+    deko_ds_state.depthWriteEnable = false;
+    deko_ds_state.depthCompareOp = DkCompareOp_Lequal;
+
+    dkRasterizerStateDefaults( &deko_rast_state );
+    deko_rast_state.cullMode = DkFace_None;
+
+    dkColorStateDefaults( &deko_color_state );
+    deko_color_state.blendEnableMask = 0u;
+    deko_color_state.alphaCompareOp = DkCompareOp_Always;
+
+    dkBlendStateDefaults( &deko_blend_state );
+    deko_blend_state.colorBlendOp = DkBlendOp_Add;
+    deko_blend_state.srcColorBlendFactor = DkBlendFactor_One;
+    deko_blend_state.dstColorBlendFactor = DkBlendFactor_Zero;
+    deko_blend_state.alphaBlendOp = DkBlendOp_Add;
+    deko_blend_state.srcAlphaBlendFactor = DkBlendFactor_One;
+    deko_blend_state.dstAlphaBlendFactor = DkBlendFactor_Zero;
+
+    deko_alpha_test_enable = 0;
+    deko_alpha_func = 8u; /* D3DCMP_ALWAYS */
+    deko_alpha_ref = 0.0f;
+    deko_sep_alpha_blend = 0;
+    deko_state_initialized = 1;
+}
+
+static DkBlendFactor map_d3d9_blend( uint32_t v )
+{
+    if (v >= 1u && v <= 11u) return (DkBlendFactor)v;
+    if (v == 14u) return DkBlendFactor_ConstColor;
+    if (v == 15u) return DkBlendFactor_InvConstColor;
+    return DkBlendFactor_One;
+}
+
+static DkBlendOp map_d3d9_blend_op( uint32_t v )
+{
+    if (v >= 1u && v <= 5u) return (DkBlendOp)v;
+    return DkBlendOp_Add;
+}
+#endif
+
 int deko3d_backend_begin_frame( void )
 {
 #ifdef WINE_NX_DEKO3D
@@ -360,23 +635,13 @@ int deko3d_backend_begin_frame( void )
         DkImageView color_view, depth_view;
         DkViewport vp = { 0.0f, 0.0f, (float)backend_state.swapchain_width, (float)backend_state.swapchain_height, 0.0f, 1.0f };
         DkScissor sc = { 0, 0, backend_state.swapchain_width, backend_state.swapchain_height };
-        DkRasterizerState rast;
-        DkColorState color_state;
         DkColorWriteState color_write;
         DkVtxAttribState fallback_attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
         uint32_t s;
 
         deko_has_vs = 0;
         deko_has_ps = 0;
-
-        if (!deko_ds_initialized)
-        {
-            dkDepthStencilStateDefaults( &deko_ds_state );
-            deko_ds_state.depthTestEnable = false;
-            deko_ds_state.depthWriteEnable = false;
-            deko_ds_state.depthCompareOp = DkCompareOp_Lequal;
-            deko_ds_initialized = 1;
-        }
+        deko_init_render_states();
 
         deko_frame_slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
         dkCmdBufClear( deko_cmdbuf );
@@ -396,13 +661,18 @@ int deko3d_backend_begin_frame( void )
             dkCmdBufBindImageDescriptorSet( deko_cmdbuf, base, DEKO3D_MAX_GPU_TEXTURES );
             dkCmdBufBindSamplerDescriptorSet( deko_cmdbuf, base + deko_sampler_desc_offset, DEKO3D_MAX_GPU_SAMPLERS );
         }
+        if (deko_ubo_mem)
+        {
+            DkGpuAddr ubo_base = dkMemBlockGetGpuAddr( deko_ubo_mem );
+            dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0, ubo_base, 16384u );
+            dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Fragment, 0, ubo_base + 16384u, 16384u );
+        }
 
-        dkRasterizerStateDefaults( &rast );
-        rast.cullMode = DkFace_None;
-        dkColorStateDefaults( &color_state );
         dkColorWriteStateDefaults( &color_write );
-        dkCmdBufBindRasterizerState( deko_cmdbuf, &rast );
-        dkCmdBufBindColorState( deko_cmdbuf, &color_state );
+        dkCmdBufBindRasterizerState( deko_cmdbuf, &deko_rast_state );
+        dkCmdBufBindColorState( deko_cmdbuf, &deko_color_state );
+        dkCmdBufBindBlendStates( deko_cmdbuf, 0, &deko_blend_state, 1 );
+        dkCmdBufSetAlphaRef( deko_cmdbuf, deko_alpha_ref );
         dkCmdBufBindColorWriteState( deko_cmdbuf, &color_write );
         dkCmdBufBindDepthStencilState( deko_cmdbuf, &deko_ds_state );
         if (deko_vtx_attrib_count)
@@ -445,32 +715,98 @@ int deko3d_backend_begin_frame( void )
 void deko3d_backend_set_render_state( uint32_t state, uint32_t value )
 {
 #ifdef WINE_NX_DEKO3D
-    int dirty = 0;
-    if (!deko_ds_initialized)
+    int ds_dirty = 0, color_dirty = 0, blend_dirty = 0, alpha_ref_dirty = 0;
+    deko_init_render_states();
+
+    switch (state)
     {
-        dkDepthStencilStateDefaults( &deko_ds_state );
-        deko_ds_state.depthTestEnable = false;
-        deko_ds_state.depthWriteEnable = false;
-        deko_ds_state.depthCompareOp = DkCompareOp_Lequal;
-        deko_ds_initialized = 1;
-    }
-    if (state == 7u) /* D3DRS_ZENABLE */
-    {
+    case 7u: /* D3DRS_ZENABLE */
         deko_ds_state.depthTestEnable = (value != 0u);
-        dirty = 1;
-    }
-    else if (state == 14u) /* D3DRS_ZWRITEENABLE */
-    {
+        ds_dirty = 1;
+        break;
+    case 14u: /* D3DRS_ZWRITEENABLE */
         deko_ds_state.depthWriteEnable = (value != 0u);
-        dirty = 1;
+        ds_dirty = 1;
+        break;
+    case 23u: /* D3DRS_ZFUNC */
+        if (value >= 1u && value <= 8u)
+        {
+            deko_ds_state.depthCompareOp = (DkCompareOp)value;
+            ds_dirty = 1;
+        }
+        break;
+    case 15u: /* D3DRS_ALPHATESTENABLE */
+        deko_alpha_test_enable = (value != 0u);
+        deko_color_state.alphaCompareOp = deko_alpha_test_enable ? (DkCompareOp)deko_alpha_func : DkCompareOp_Always;
+        color_dirty = 1;
+        break;
+    case 24u: /* D3DRS_ALPHAREF */
+        deko_alpha_ref = (float)(value & 0xFFu) / 255.0f;
+        alpha_ref_dirty = 1;
+        break;
+    case 25u: /* D3DRS_ALPHAFUNC */
+        if (value >= 1u && value <= 8u)
+        {
+            deko_alpha_func = value;
+            if (deko_alpha_test_enable)
+            {
+                deko_color_state.alphaCompareOp = (DkCompareOp)deko_alpha_func;
+                color_dirty = 1;
+            }
+        }
+        break;
+    case 27u: /* D3DRS_ALPHABLENDENABLE */
+        dkColorStateSetBlendEnable( &deko_color_state, 0, value != 0u );
+        color_dirty = 1;
+        break;
+    case 19u: /* D3DRS_SRCBLEND */
+        deko_blend_state.srcColorBlendFactor = map_d3d9_blend( value );
+        if (!deko_sep_alpha_blend) deko_blend_state.srcAlphaBlendFactor = deko_blend_state.srcColorBlendFactor;
+        blend_dirty = 1;
+        break;
+    case 20u: /* D3DRS_DESTBLEND */
+        deko_blend_state.dstColorBlendFactor = map_d3d9_blend( value );
+        if (!deko_sep_alpha_blend) deko_blend_state.dstAlphaBlendFactor = deko_blend_state.dstColorBlendFactor;
+        blend_dirty = 1;
+        break;
+    case 171u: /* D3DRS_BLENDOP */
+        deko_blend_state.colorBlendOp = map_d3d9_blend_op( value );
+        if (!deko_sep_alpha_blend) deko_blend_state.alphaBlendOp = deko_blend_state.colorBlendOp;
+        blend_dirty = 1;
+        break;
+    case 206u: /* D3DRS_SEPARATEALPHABLENDENABLE */
+        deko_sep_alpha_blend = (value != 0u);
+        if (!deko_sep_alpha_blend)
+        {
+            deko_blend_state.srcAlphaBlendFactor = deko_blend_state.srcColorBlendFactor;
+            deko_blend_state.dstAlphaBlendFactor = deko_blend_state.dstColorBlendFactor;
+            deko_blend_state.alphaBlendOp = deko_blend_state.colorBlendOp;
+            blend_dirty = 1;
+        }
+        break;
+    case 207u: /* D3DRS_SRCBLENDALPHA */
+        deko_blend_state.srcAlphaBlendFactor = map_d3d9_blend( value );
+        blend_dirty = 1;
+        break;
+    case 208u: /* D3DRS_DESTBLENDALPHA */
+        deko_blend_state.dstAlphaBlendFactor = map_d3d9_blend( value );
+        blend_dirty = 1;
+        break;
+    case 209u: /* D3DRS_BLENDOPALPHA */
+        deko_blend_state.alphaBlendOp = map_d3d9_blend_op( value );
+        blend_dirty = 1;
+        break;
+    default:
+        break;
     }
-    else if (state == 23u && value >= 1u && value <= 8u) /* D3DRS_ZFUNC */
+
+    if (deko_swapchain && deko_cmdbuf && deko_frame_slot >= 0)
     {
-        deko_ds_state.depthCompareOp = (DkCompareOp)value;
-        dirty = 1;
+        if (ds_dirty) dkCmdBufBindDepthStencilState( deko_cmdbuf, &deko_ds_state );
+        if (color_dirty) dkCmdBufBindColorState( deko_cmdbuf, &deko_color_state );
+        if (blend_dirty) dkCmdBufBindBlendStates( deko_cmdbuf, 0, &deko_blend_state, 1 );
+        if (alpha_ref_dirty) dkCmdBufSetAlphaRef( deko_cmdbuf, deko_alpha_ref );
     }
-    if (dirty && deko_swapchain && deko_cmdbuf && deko_frame_slot >= 0)
-        dkCmdBufBindDepthStencilState( deko_cmdbuf, &deko_ds_state );
 #else
     (void)state; (void)value;
 #endif
@@ -851,43 +1187,64 @@ int deko3d_backend_load_shader( uint32_t slot_id, const void *dksh_data, size_t 
 }
 
 #ifdef WINE_NX_DEKO3D
-static int load_dksh_file_into_shader( const char *path, DkShader *out_shader )
+static int load_dksh_mem_into_shader( const void *buf, size_t len, DkShader *out_shader )
 {
-    FILE *f;
-    long len;
-    void *buf;
     DkShaderMaker maker;
     uint32_t aligned;
 
-    if (!deko_code_mem || !path || !out_shader) return 0;
-    f = fopen( path, "rb" );
-    if (!f) return 0;
-    if (fseek( f, 0, SEEK_END ) || (len = ftell( f )) < (long)DEKO3D_DKSH_MIN_SIZE ||
-        len > 1024 * 1024 || fseek( f, 0, SEEK_SET ))
-    {
-        fclose( f );
-        return 0;
-    }
-    buf = malloc( (size_t)len );
-    if (!buf || fread( buf, 1, (size_t)len, f ) != (size_t)len || !deko3d_dksh_valid( buf, (size_t)len ))
-    {
-        fclose( f );
-        free( buf );
-        return 0;
-    }
-    fclose( f );
+    if (!deko_code_mem || !out_shader || !deko3d_dksh_valid( buf, len )) return 0;
     aligned = align_up( (uint32_t)len, DK_SHADER_CODE_ALIGNMENT );
-    if (deko_code_cursor + aligned > DEKO3D_CODE_POOL_SIZE)
-    {
-        free( buf );
-        return 0;
-    }
-    memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_code_mem ) + deko_code_cursor, buf, (size_t)len );
-    free( buf );
+    if (deko_code_cursor + aligned > DEKO3D_CODE_POOL_SIZE) return 0;
+    memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_code_mem ) + deko_code_cursor, buf, len );
     dkShaderMakerDefaults( &maker, deko_code_mem, deko_code_cursor );
     dkShaderInitialize( out_shader, &maker );
     deko_code_cursor += aligned;
     return 1;
+}
+
+static int load_or_compile_ffp_shader( int is_pixel, uint64_t hash, const char *glsl, DkShader *out_shader )
+{
+    char root[768], tmp_path[832];
+    const char *suffix;
+    void *data = NULL;
+    size_t size = 0;
+    FILE *f;
+    long len;
+    int ok = 0;
+
+    suffix = strstr( backend_state.cache_dir, "/cache/deko3d" );
+    if (!suffix || (size_t)(suffix - backend_state.cache_dir) >= sizeof(root)) return 0;
+    memcpy( root, backend_state.cache_dir, (size_t)(suffix - backend_state.cache_dir) );
+    root[suffix - backend_state.cache_dir] = 0;
+
+    if (deko3d_shader_cache_lookup( root, hash, &data, &size ))
+    {
+        ok = load_dksh_mem_into_shader( data, size, out_shader );
+        free( data );
+        return ok;
+    }
+    if (!deko3d_shader_cache_path( root, hash, tmp_path, sizeof(tmp_path) ) ||
+        !deko3d_compile_glsl_to_dksh( is_pixel, glsl, tmp_path ))
+        return 0;
+    f = fopen( tmp_path, "rb" );
+    if (f)
+    {
+        if (!fseek( f, 0, SEEK_END ) && (len = ftell( f )) >= (long)DEKO3D_DKSH_MIN_SIZE &&
+            len <= 1024 * 1024 && !fseek( f, 0, SEEK_SET ))
+        {
+            data = malloc( (size_t)len );
+            if (data && fread( data, 1, (size_t)len, f ) == (size_t)len &&
+                deko3d_dksh_valid( data, (size_t)len ))
+            {
+                deko3d_shader_cache_store( root, hash, data, (size_t)len );
+                ok = load_dksh_mem_into_shader( data, (size_t)len, out_shader );
+            }
+            free( data );
+        }
+        fclose( f );
+    }
+    remove( tmp_path );
+    return ok;
 }
 
 static int ensure_ffp_shaders( void )
@@ -904,6 +1261,8 @@ static int ensure_ffp_shaders( void )
         "layout(location = 1) out vec4 o1;\n"
         "layout(location = 2) out vec4 o2;\n"
         "layout(location = 3) out vec4 o3;\n"
+        "layout(location = 8) out vec4 oD0;\n"
+        "layout(location = 9) out vec4 oD1;\n"
         "void main() {\n"
         "  if (vp_inv.w > 0.5) {\n"
         "    gl_Position = vec4(in_pos.x * vp_inv.x - 1.0, 1.0 - in_pos.y * vp_inv.y, 0.0, 1.0);\n"
@@ -912,44 +1271,36 @@ static int ensure_ffp_shaders( void )
         "  }\n"
         "  if (vp_inv.z > 0.5) {\n"
         "    o0 = in_a2;\n"
-        "    o1 = in_a1;\n"
-        "    o2 = in_a3;\n"
-        "    o3 = in_a4;\n"
+        "    o1 = in_a3;\n"
+        "    o2 = in_a4;\n"
+        "    o3 = vec4(0.0);\n"
+        "    oD0 = in_a1;\n"
         "  } else {\n"
         "    o0 = in_a1;\n"
         "    o1 = in_a2;\n"
         "    o2 = in_a3;\n"
         "    o3 = in_a4;\n"
+        "    oD0 = vec4(1.0);\n"
         "  }\n"
+        "  oD1 = vec4(0.0);\n"
         "}\n";
     static const char ffp_ps_glsl[] =
         "#version 460\n"
-        "layout(location = 0) in vec4 v0;\n"
+        "layout(location = 0) in vec4 t0;\n"
+        "layout(location = 8) in vec4 v0;\n"
         "layout(binding = 0) uniform sampler2D s0;\n"
         "layout(location = 0) out vec4 oC0;\n"
         "void main() {\n"
-        "  oC0 = texture(s0, v0.xy);\n"
+        "  oC0 = texture(s0, t0.xy) * v0;\n"
         "}\n";
-    char vs_path[832], ps_path[832];
 
     if (deko_ffp_ready) return 1;
     if (deko_ffp_tried || !backend_state.cache_dir[0]) return 0;
     deko_ffp_tried = 1;
-    if ((size_t)snprintf( vs_path, sizeof(vs_path), "%s/ffp_vs_v2.dksh", backend_state.cache_dir ) >= sizeof(vs_path) ||
-        (size_t)snprintf( ps_path, sizeof(ps_path), "%s/ffp_ps_v2.dksh", backend_state.cache_dir ) >= sizeof(ps_path))
+    if (!load_or_compile_ffp_shader( 0, 0xFFFFFFFF00000003ULL, ffp_vs_glsl, &deko_ffp_vs ))
         return 0;
-    if (!load_dksh_file_into_shader( vs_path, &deko_ffp_vs ))
-    {
-        if (!deko3d_compile_glsl_to_dksh( 0, ffp_vs_glsl, vs_path ) ||
-            !load_dksh_file_into_shader( vs_path, &deko_ffp_vs ))
-            return 0;
-    }
-    if (!load_dksh_file_into_shader( ps_path, &deko_ffp_ps ))
-    {
-        if (!deko3d_compile_glsl_to_dksh( 1, ffp_ps_glsl, ps_path ) ||
-            !load_dksh_file_into_shader( ps_path, &deko_ffp_ps ))
-            return 0;
-    }
+    if (!load_or_compile_ffp_shader( 1, 0xFFFFFFFF00000004ULL, ffp_ps_glsl, &deko_ffp_ps ))
+        return 0;
     deko_ffp_ready = 1;
     return 1;
 }
@@ -992,16 +1343,25 @@ void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
         if (deko_has_vs && deko_has_ps)
         {
             if (deko_frame_slot < 0) deko3d_backend_begin_frame();
-            if (using_ffp_vs && deko_ubo_mem)
+            if (deko_ubo_mem)
             {
-                float vp_inv[4];
-                DkGpuAddr ffp_ubo = dkMemBlockGetGpuAddr( deko_ubo_mem ) + 32768u;
-                vp_inv[0] = backend_state.swapchain_width ? (2.0f / (float)backend_state.swapchain_width) : (2.0f / 1280.0f);
-                vp_inv[1] = backend_state.swapchain_height ? (2.0f / (float)backend_state.swapchain_height) : (2.0f / 720.0f);
-                vp_inv[2] = deko_ffp_has_diffuse ? 1.0f : 0.0f;
-                vp_inv[3] = deko_ffp_is_rhw ? 1.0f : 0.0f;
-                dkCmdBufPushConstants( deko_cmdbuf, ffp_ubo, 256u, 0, sizeof(vp_inv), vp_inv );
-                dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0, ffp_ubo, 256u );
+                DkGpuAddr ubo_base = dkMemBlockGetGpuAddr( deko_ubo_mem );
+                if (using_ffp_vs)
+                {
+                    float vp_inv[4];
+                    DkGpuAddr ffp_ubo = ubo_base + 32768u;
+                    vp_inv[0] = backend_state.swapchain_width ? (2.0f / (float)backend_state.swapchain_width) : (2.0f / 1280.0f);
+                    vp_inv[1] = backend_state.swapchain_height ? (2.0f / (float)backend_state.swapchain_height) : (2.0f / 720.0f);
+                    vp_inv[2] = deko_ffp_has_diffuse ? 1.0f : 0.0f;
+                    vp_inv[3] = deko_ffp_is_rhw ? 1.0f : 0.0f;
+                    dkCmdBufPushConstants( deko_cmdbuf, ffp_ubo, 256u, 0, sizeof(vp_inv), vp_inv );
+                    dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0, ffp_ubo, 256u );
+                }
+                else
+                {
+                    dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0, ubo_base, 16384u );
+                }
+                dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Fragment, 0, ubo_base + 16384u, 16384u );
             }
             dkCmdBufBindShaders( deko_cmdbuf, DkStageFlag_GraphicsMask, list, count );
         }
@@ -1247,11 +1607,14 @@ int deko3d_backend_init( const char *runtime_dir )
 {
     if (backend_state.initialized) return 1;
     memset( &backend_state, 0, sizeof(backend_state) );
+    pack_reset();
     if (runtime_dir && runtime_dir[0])
     {
         if ((size_t)snprintf( backend_state.cache_dir, sizeof(backend_state.cache_dir),
                               "%s/cache/deko3d", runtime_dir ) < sizeof(backend_state.cache_dir))
             make_directories( backend_state.cache_dir );
+        if (deko3d_shader_cache_pack_path( runtime_dir, backend_state.cache_file, sizeof(backend_state.cache_file) ))
+            pack_ensure_loaded( backend_state.cache_file );
     }
 
 #ifdef WINE_NX_DEKO3D
@@ -1266,6 +1629,9 @@ int deko3d_backend_init( const char *runtime_dir )
         deko_data_cursor = 0;
         deko_tex_cursor = 0;
         deko_vtx_attrib_count = 0;
+        deko_state_initialized = 0;
+        deko_ffp_ready = 0;
+        deko_ffp_tried = 0;
         memset( deko_shader_loaded, 0, sizeof(deko_shader_loaded) );
         memset( deko_tex_loaded, 0, sizeof(deko_tex_loaded) );
 
@@ -1373,7 +1739,11 @@ void deko3d_backend_shutdown( void )
     memset( deko_shader_loaded, 0, sizeof(deko_shader_loaded) );
     memset( deko_tex_loaded, 0, sizeof(deko_tex_loaded) );
     deko_vtx_attrib_count = 0;
+    deko_state_initialized = 0;
+    deko_ffp_ready = 0;
+    deko_ffp_tried = 0;
 #endif
+    pack_reset();
     backend_state.native_device_ready = 0;
     backend_state.initialized = 0;
 }

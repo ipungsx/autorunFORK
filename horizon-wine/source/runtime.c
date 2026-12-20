@@ -1906,11 +1906,12 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         const char *deko_dir = launcher_deko3d_directory( main_image_info.Machine );
         const struct deko3d_backend_state *state;
 
+        deko3d_backend_set_game_name( target );
         deko3d_backend_init( RUNTIME_DIR );
         state = deko3d_backend_status();
         log_line( "[DEKO3D] backend initialized (native=%s, cache=%s)",
                   state->native_device_ready ? "ready" : deko3d_backend_available() ? "failed" : "stub",
-                  state->cache_dir );
+                  state->cache_file[0] ? state->cache_file : state->cache_dir );
         if (deko_dir && deko3d_backend_payload_ready( RUNTIME_DIR, main_image_info.Machine ))
         {
             snprintf( graphics_path, sizeof(graphics_path), "C:\\%s;", deko_dir );

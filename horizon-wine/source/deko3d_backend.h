@@ -15,6 +15,7 @@ struct deko3d_backend_state
     uint32_t swapchain_width;
     uint32_t swapchain_height;
     char cache_dir[768];
+    char cache_file[832];
     unsigned int cache_hits;
     unsigned int cache_misses;
     unsigned int frames_presented;
@@ -23,6 +24,7 @@ struct deko3d_backend_state
 };
 
 int deko3d_backend_available( void );
+void deko3d_backend_set_game_name( const char *target_path );
 int deko3d_backend_init( const char *runtime_dir );
 void deko3d_backend_shutdown( void );
 const struct deko3d_backend_state *deko3d_backend_status( void );
@@ -59,6 +61,7 @@ void deko3d_backend_debug_state( char *out, size_t out_size );
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size );
 int deko3d_dksh_valid( const void *data, size_t size );
 int deko3d_shader_cache_path( const char *runtime_dir, uint64_t hash, char *out, size_t out_size );
+int deko3d_shader_cache_pack_path( const char *runtime_dir, char *out, size_t out_size );
 int deko3d_shader_cache_store( const char *runtime_dir, uint64_t hash, const void *dksh_data, size_t dksh_size );
 int deko3d_shader_cache_lookup( const char *runtime_dir, uint64_t hash, void **out_data, size_t *out_size );
 
