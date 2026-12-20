@@ -4206,6 +4206,7 @@ int main( int argc, char **argv )
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
 #ifdef WINE_NX_MESA_SWITCH
             runtime_d3d = settings.d3d;
+            if (runtime_d3d == LAUNCHER_D3D_DEKO3D) wine_nx_compositor_mode = 0;
             runtime_dxvk_source = settings.dxvk_source;
             runtime_dxvk_hud = settings.dxvk_hud;
             wine_nx_graphics_configure( launcher_frame_limits[settings.frame_limit], settings.vsync );

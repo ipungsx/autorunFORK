@@ -205,6 +205,12 @@ static DkPrimitive map_d3d9_primitive( uint32_t prim_type, uint32_t prim_count, 
 }
 #endif
 
+#ifdef WINE_NX_DEKO3D
+extern void *wine_nx_gl_acquire_window( void ) __attribute__((weak));
+extern void wine_nx_gl_release_window( void ) __attribute__((weak));
+static int deko_window_acquired;
+#endif
+
 int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
 {
     if (!width) width = 1280;
@@ -221,7 +227,15 @@ int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
         DkMemBlockMaker mem_maker;
         DkSwapchainMaker sc_maker;
         DkImage const *fb_ptrs[DEKO3D_FB_COUNT];
+        NWindow *win = NULL;
         uint32_t color_size, depth_size, total_size, i;
+
+        if (&wine_nx_gl_acquire_window)
+        {
+            win = (NWindow *)wine_nx_gl_acquire_window();
+            if (win) deko_window_acquired = 1;
+        }
+        if (!win) win = nwindowGetDefault();
 
         dkImageLayoutMakerDefaults( &layout_maker, deko_device );
         layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression;
@@ -243,7 +257,12 @@ int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
         dkMemBlockMakerDefaults( &mem_maker, deko_device, total_size );
         mem_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
         deko_fb_mem = dkMemBlockCreate( &mem_maker );
-        if (!deko_fb_mem) return 0;
+        if (!deko_fb_mem)
+        {
+            if (deko_window_acquired && &wine_nx_gl_release_window) wine_nx_gl_release_window();
+            deko_window_acquired = 0;
+            return 0;
+        }
 
         for (i = 0; i < DEKO3D_FB_COUNT; i++)
         {
@@ -252,12 +271,14 @@ int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
         }
         dkImageInitialize( &deko_depth_img, &depth_layout, deko_fb_mem, DEKO3D_FB_COUNT * color_size );
 
-        dkSwapchainMakerDefaults( &sc_maker, deko_device, nwindowGetDefault(), fb_ptrs, DEKO3D_FB_COUNT );
+        dkSwapchainMakerDefaults( &sc_maker, deko_device, win, fb_ptrs, DEKO3D_FB_COUNT );
         deko_swapchain = dkSwapchainCreate( &sc_maker );
         if (!deko_swapchain)
         {
             dkMemBlockDestroy( deko_fb_mem );
             deko_fb_mem = NULL;
+            if (deko_window_acquired && &wine_nx_gl_release_window) wine_nx_gl_release_window();
+            deko_window_acquired = 0;
             return 0;
         }
         backend_state.swapchain_ready = 1;
@@ -275,6 +296,8 @@ void deko3d_backend_destroy_swapchain( void )
     if (deko_queue) dkQueueWaitIdle( deko_queue );
     if (deko_swapchain) { dkSwapchainDestroy( deko_swapchain ); deko_swapchain = NULL; }
     if (deko_fb_mem) { dkMemBlockDestroy( deko_fb_mem ); deko_fb_mem = NULL; }
+    if (deko_window_acquired && &wine_nx_gl_release_window) wine_nx_gl_release_window();
+    deko_window_acquired = 0;
     deko_frame_slot = -1;
 #endif
     backend_state.swapchain_ready = 0;

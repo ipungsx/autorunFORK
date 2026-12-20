@@ -18,6 +18,13 @@
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
 
+extern void wine_nx_runtime_trace( const char *message ) __attribute__((weak));
+
+static void deko3d_trace( const char *message )
+{
+    if (&wine_nx_runtime_trace) wine_nx_runtime_trace( message );
+}
+
 struct deko3d_stream_binding
 {
     uint32_t buffer_id;
@@ -147,6 +154,13 @@ static NTSTATUS nx_deko3d_create_device_unix( void *args )
             device_slots[i].vsync = params->vsync;
             deko3d_backend_create_swapchain( device_slots[i].width, device_slots[i].height );
             params->device_id = i + 1;
+            {
+                char msg[192];
+                snprintf( msg, sizeof(msg), "[DEKO3D] device %u created (%ux%u, swapchain=%d, uam=%d)",
+                          params->device_id, device_slots[i].width, device_slots[i].height,
+                          deko3d_backend_status()->swapchain_ready, deko3d_runtime_compiler_available() );
+                deko3d_trace( msg );
+            }
             pthread_mutex_unlock( &deko3d_mutex );
             return STATUS_SUCCESS;
         }
@@ -223,6 +237,13 @@ static NTSTATUS nx_deko3d_present_unix( void *args )
     }
     deko3d_backend_present();
     slot->frame_index++;
+    if (slot->frame_index == 1 || (slot->frame_index % 300u) == 0)
+    {
+        char msg[192];
+        snprintf( msg, sizeof(msg), "[DEKO3D] present frame=%u draws=%u shaders=%u",
+                  slot->frame_index, slot->draw_calls, deko3d_backend_status()->gpu_shaders_loaded );
+        deko3d_trace( msg );
+    }
     slot->draw_calls = 0;
     params->frame_index = slot->frame_index;
     pthread_mutex_unlock( &deko3d_mutex );

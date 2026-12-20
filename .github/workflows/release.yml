@@ -74,6 +74,7 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work \
             -e DEVKITPRO=/opt/devkitpro \
             "$image" sh -ec '
+              apt-get update -qq && apt-get install -y -qq meson ninja-build python3-mako bison flex >/dev/null
               mkdir -p horizon-wine/toolchains/uam
               cat > /tmp/switch-uam-cross.txt << "EOF"
               [binaries]
@@ -90,15 +91,13 @@ jobs:
               cpu = "cortex-a57"
               endian = "little"
               EOF
-              if command -v meson >/dev/null 2>&1; then
-                meson setup horizon-wine/toolchains/uam-build horizon-wine/toolchains/uam-src --cross-file /tmp/switch-uam-cross.txt --buildtype=release || true
-                if [ -f horizon-wine/toolchains/uam-build/build.ninja ]; then
-                  ninja -C horizon-wine/toolchains/uam-build -j"$(nproc)" || true
-                  if [ -f horizon-wine/toolchains/uam-build/libuam.a ]; then
-                    /opt/devkitpro/devkitA64/bin/aarch64-none-elf-ld -r --whole-archive horizon-wine/toolchains/uam-build/libuam.a -o horizon-wine/toolchains/uam/libuam_runtime.o
-                    /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objcopy --keep-global-symbol=deko3d_uam_compile_glsl_to_dksh horizon-wine/toolchains/uam/libuam_runtime.o
-                    ls -lh horizon-wine/toolchains/uam/libuam_runtime.o
-                  fi
+              meson setup horizon-wine/toolchains/uam-build horizon-wine/toolchains/uam-src --cross-file /tmp/switch-uam-cross.txt --buildtype=release || true
+              if [ -f horizon-wine/toolchains/uam-build/build.ninja ]; then
+                ninja -C horizon-wine/toolchains/uam-build -j"$(nproc)" || true
+                if [ -f horizon-wine/toolchains/uam-build/libuam.a ]; then
+                  /opt/devkitpro/devkitA64/bin/aarch64-none-elf-ld -r --whole-archive horizon-wine/toolchains/uam-build/libuam.a -o horizon-wine/toolchains/uam/libuam_runtime.o
+                  /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objcopy --keep-global-symbol=deko3d_uam_compile_glsl_to_dksh horizon-wine/toolchains/uam/libuam_runtime.o
+                  ls -lh horizon-wine/toolchains/uam/libuam_runtime.o
                 fi
               fi
             '
