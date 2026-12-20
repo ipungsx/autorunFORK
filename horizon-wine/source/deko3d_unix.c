@@ -11,6 +11,7 @@
 #include "wine/unixlib.h"
 
 #include "deko3d_backend.h"
+#include "deko3d_loading.h"
 #include "deko3d_shader.h"
 #include "deko3d_unixlib.h"
 
@@ -91,6 +92,7 @@ static struct deko3d_device_slot device_slots[NX_DEKO3D_MAX_DEVICES];
 static struct deko3d_shader_slot shader_slots[NX_DEKO3D_MAX_SHADERS];
 static struct deko3d_buffer_slot buffer_slots[NX_DEKO3D_MAX_BUFFERS];
 static struct deko3d_texture_slot texture_slots[NX_DEKO3D_MAX_TEXTURES];
+static struct deko3d_loading_stats loading_stats;
 
 static const char *current_cache_root( void )
 {
@@ -153,6 +155,8 @@ static NTSTATUS nx_deko3d_create_device_unix( void *args )
             device_slots[i].windowed = params->windowed;
             device_slots[i].vsync = params->vsync;
             deko3d_backend_create_swapchain( device_slots[i].width, device_slots[i].height );
+            memset( &loading_stats, 0, sizeof(loading_stats) );
+            deko3d_backend_show_loading( &loading_stats, 1 );
             params->device_id = i + 1;
             {
                 char msg[192];
@@ -283,6 +287,7 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
     if (root && deko3d_shader_cache_lookup( root, hash, &cached, &cached_size ))
     {
         params->cache_hit = 1;
+        loading_stats.cached++;
     }
     else
     {
@@ -309,15 +314,44 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
                     if (!cached && root && deko3d_runtime_compiler_available())
                     {
                         char cache_path[832];
+                        int first_compile = (loading_stats.compiled == 0 && loading_stats.failed == 0);
+                        loading_stats.current_is_pixel = (params->stage == NX_DEKO3D_STAGE_PIXEL);
+                        loading_stats.current_hash = hash;
+                        loading_stats.tick++;
+                        deko3d_backend_show_loading( &loading_stats, first_compile );
                         if (deko3d_shader_cache_path( root, hash, cache_path, sizeof(cache_path) ) &&
                             deko3d_compile_glsl_to_dksh( params->stage == NX_DEKO3D_STAGE_PIXEL, glsl, cache_path ) &&
                             deko3d_shader_cache_lookup( root, hash, &cached, &cached_size ))
                         {
                             params->dksh_compiled = 1;
+                            loading_stats.compiled++;
+                        }
+                        else
+                        {
+                            loading_stats.failed++;
+                        }
+                        loading_stats.tick++;
+                        deko3d_backend_show_loading( &loading_stats, 0 );
+                        {
+                            unsigned int total = loading_stats.compiled + loading_stats.failed;
+                            if (total <= 5 || (total % 25u) == 0)
+                            {
+                                char msg[192];
+                                snprintf( msg, sizeof(msg),
+                                          "[DEKO3D] shader %016llx (%s) compiled=%u cached=%u failed=%u",
+                                          (unsigned long long)hash,
+                                          params->stage == NX_DEKO3D_STAGE_PIXEL ? "PS" : "VS",
+                                          loading_stats.compiled, loading_stats.cached, loading_stats.failed );
+                                deko3d_trace( msg );
+                            }
                         }
                     }
                 }
-                else free( tmp );
+                else
+                {
+                    loading_stats.failed++;
+                    free( tmp );
+                }
             }
         }
     }

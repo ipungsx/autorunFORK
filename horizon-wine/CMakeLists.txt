@@ -998,10 +998,11 @@ set_property(SOURCE source/launcher_update.c APPEND PROPERTY COMPILE_DEFINITIONS
 set_property(SOURCE source/launcher.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_HAS_EMBEDDED_LOGO)
 find_library(SWITCH_DEKO3D deko3d HINTS "${CMAKE_CURRENT_SOURCE_DIR}/toolchains/deko3d/lib" "$ENV{DEVKITPRO}/libnx/lib" "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_path(SWITCH_DEKO3D_INCLUDE deko3d.h HINTS "${CMAKE_CURRENT_SOURCE_DIR}/toolchains/deko3d/include" "$ENV{DEVKITPRO}/libnx/include" "$ENV{DEVKITPRO}/portlibs/switch/include")
-target_sources(wine-nx-runtime PRIVATE source/deko3d_backend.c source/deko3d_shader.c)
+target_sources(wine-nx-runtime PRIVATE source/deko3d_backend.c source/deko3d_loading.c source/deko3d_shader.c)
 if(SWITCH_DEKO3D AND SWITCH_DEKO3D_INCLUDE)
     message(STATUS "Deko3D: ${SWITCH_DEKO3D}")
-    set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY INCLUDE_DIRECTORIES "${SWITCH_DEKO3D_INCLUDE}")
+    set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY INCLUDE_DIRECTORIES
+        "${SWITCH_DEKO3D_INCLUDE}" "$ENV{DEVKITPRO}/portlibs/switch/include/SDL2")
     set_property(SOURCE source/deko3d_backend.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_DEKO3D)
 endif()
 set(SWITCH_UAM_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/toolchains/uam/libuam_runtime.o")

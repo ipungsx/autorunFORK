@@ -44,6 +44,9 @@ void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t pr
 void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint32_t start_index, uint32_t prim_count );
 int deko3d_backend_present( void );
 
+struct deko3d_loading_stats;
+void deko3d_backend_show_loading( const struct deko3d_loading_stats *stats, int force );
+
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size );
 int deko3d_dksh_valid( const void *data, size_t size );
 int deko3d_shader_cache_path( const char *runtime_dir, uint64_t hash, char *out, size_t out_size );

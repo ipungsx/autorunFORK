@@ -67,40 +67,10 @@ jobs:
         run: |
           set -eu
           image="$(cat horizon-wine/switch-dev.txt)"
-          git clone --depth 1 https://github.com/devkitPro/uam.git horizon-wine/toolchains/uam-src
-          cp horizon-wine/source/deko3d_uam_bridge.cpp horizon-wine/toolchains/uam-src/source/
-          sed -i "s/'main.cpp'/'deko3d_uam_bridge.cpp'/" horizon-wine/toolchains/uam-src/source/meson.build
-          sed -i "s/executable('uam'/static_library('uam'/" horizon-wine/toolchains/uam-src/meson.build
           docker run --rm -v "$PWD:/work" -w /work \
             -e DEVKITPRO=/opt/devkitpro \
-            "$image" sh -ec '
-              apt-get update -qq && apt-get install -y -qq meson ninja-build python3-mako bison flex >/dev/null
-              mkdir -p horizon-wine/toolchains/uam
-              cat > /tmp/switch-uam-cross.txt << "EOF"
-              [binaries]
-              c = "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc"
-              cpp = "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++"
-              ar = "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-ar"
-              strip = "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-strip"
-              [built-in options]
-              c_args = ["-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE", "-D__SWITCH__"]
-              cpp_args = ["-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE", "-D__SWITCH__"]
-              [host_machine]
-              system = "horizon"
-              cpu_family = "aarch64"
-              cpu = "cortex-a57"
-              endian = "little"
-              EOF
-              meson setup horizon-wine/toolchains/uam-build horizon-wine/toolchains/uam-src --cross-file /tmp/switch-uam-cross.txt --buildtype=release || true
-              if [ -f horizon-wine/toolchains/uam-build/build.ninja ]; then
-                ninja -C horizon-wine/toolchains/uam-build -j"$(nproc)" || true
-                if [ -f horizon-wine/toolchains/uam-build/libuam.a ]; then
-                  /opt/devkitpro/devkitA64/bin/aarch64-none-elf-ld -r --whole-archive horizon-wine/toolchains/uam-build/libuam.a -o horizon-wine/toolchains/uam/libuam_runtime.o
-                  /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objcopy --keep-global-symbol=deko3d_uam_compile_glsl_to_dksh horizon-wine/toolchains/uam/libuam_runtime.o
-                  ls -lh horizon-wine/toolchains/uam/libuam_runtime.o
-                fi
-              fi
-            '
+            "$image" sh -ec 'git config --global --add safe.directory "*"; sh horizon-wine/build-uam.sh'
+          sudo chown -R "$(id -u):$(id -g)" horizon-wine/toolchains
 
       - name: Build Autorun Switch package
         run: |

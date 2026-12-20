@@ -5,22 +5,25 @@
 #include <sys/stat.h>
 
 #include "deko3d_backend.h"
+#include "deko3d_loading.h"
 #include "launcher_settings.h"
 
 #ifdef WINE_NX_DEKO3D
 #include <switch.h>
 #include <deko3d.h>
+#include <SDL.h>
+#include <SDL_ttf.h>
 #endif
 
 static struct deko3d_backend_state backend_state;
 
 #ifdef WINE_NX_DEKO3D
 #define DEKO3D_FB_COUNT 2u
-#define DEKO3D_CODE_POOL_SIZE (4u * 1024u * 1024u)
+#define DEKO3D_CODE_POOL_SIZE (16u * 1024u * 1024u)
 #define DEKO3D_DATA_POOL_SIZE (16u * 1024u * 1024u)
 #define DEKO3D_CMD_POOL_SIZE  (2u * 1024u * 1024u)
 #define DEKO3D_UBO_POOL_SIZE  (64u * 1024u)
-#define DEKO3D_MAX_GPU_SHADERS 256u
+#define DEKO3D_MAX_GPU_SHADERS 2048u
 
 static DkDevice deko_device;
 static DkQueue deko_queue;
@@ -29,6 +32,7 @@ static DkMemBlock deko_data_mem;
 static DkMemBlock deko_cmd_mem;
 static DkMemBlock deko_ubo_mem;
 static DkMemBlock deko_fb_mem;
+static DkMemBlock deko_loading_mem;
 static DkCmdBuf deko_cmdbuf;
 static DkImage deko_color_imgs[DEKO3D_FB_COUNT];
 static DkImage deko_depth_img;
@@ -38,6 +42,7 @@ static uint32_t deko_code_cursor;
 static uint32_t deko_data_cursor;
 static DkShader deko_shaders[DEKO3D_MAX_GPU_SHADERS];
 static int deko_shader_loaded[DEKO3D_MAX_GPU_SHADERS];
+static uint64_t deko_loading_last_ns;
 #endif
 
 static int make_directory( const char *path )
@@ -238,7 +243,8 @@ int deko3d_backend_create_swapchain( uint32_t width, uint32_t height )
         if (!win) win = nwindowGetDefault();
 
         dkImageLayoutMakerDefaults( &layout_maker, deko_device );
-        layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression;
+        layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
+                             DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
         layout_maker.format = DkImageFormat_RGBA8_Unorm;
         layout_maker.dimensions[0] = width;
         layout_maker.dimensions[1] = height;
@@ -294,11 +300,13 @@ void deko3d_backend_destroy_swapchain( void )
 {
 #ifdef WINE_NX_DEKO3D
     if (deko_queue) dkQueueWaitIdle( deko_queue );
+    if (deko_loading_mem) { dkMemBlockDestroy( deko_loading_mem ); deko_loading_mem = NULL; }
     if (deko_swapchain) { dkSwapchainDestroy( deko_swapchain ); deko_swapchain = NULL; }
     if (deko_fb_mem) { dkMemBlockDestroy( deko_fb_mem ); deko_fb_mem = NULL; }
     if (deko_window_acquired && &wine_nx_gl_release_window) wine_nx_gl_release_window();
     deko_window_acquired = 0;
     deko_frame_slot = -1;
+    deko_loading_last_ns = 0;
 #endif
     backend_state.swapchain_ready = 0;
 }
@@ -521,6 +529,163 @@ int deko3d_backend_present( void )
 #endif
     backend_state.frames_presented++;
     return 1;
+}
+
+#ifdef WINE_NX_DEKO3D
+extern int wine_nx_osk_font( const void **data, size_t *size ) __attribute__((weak));
+
+struct deko_font_slot
+{
+    int size;
+    TTF_Font *font;
+};
+
+static struct deko_font_slot deko_loading_fonts[4];
+static int deko_loading_font_failed;
+
+static TTF_Font *deko_loading_font( int size )
+{
+    const void *data = NULL;
+    size_t bytes = 0;
+    size_t i;
+
+    if (size < 10) size = 10;
+    for (i = 0; i < sizeof(deko_loading_fonts) / sizeof(deko_loading_fonts[0]); i++)
+        if (deko_loading_fonts[i].font && deko_loading_fonts[i].size == size)
+            return deko_loading_fonts[i].font;
+    if (deko_loading_font_failed || !&wine_nx_osk_font) return NULL;
+    if (!TTF_WasInit() && TTF_Init() != 0) { deko_loading_font_failed = 1; return NULL; }
+    if (!wine_nx_osk_font( &data, &bytes ) || !data || !bytes) { deko_loading_font_failed = 1; return NULL; }
+    for (i = 0; i < sizeof(deko_loading_fonts) / sizeof(deko_loading_fonts[0]); i++)
+    {
+        if (!deko_loading_fonts[i].font)
+        {
+            deko_loading_fonts[i].font = TTF_OpenFontRW( SDL_RWFromConstMem( data, (int)bytes ), 1, size );
+            deko_loading_fonts[i].size = size;
+            return deko_loading_fonts[i].font;
+        }
+    }
+    return deko_loading_fonts[0].font;
+}
+
+static int deko_loading_text_cb( void *ctx, uint32_t *pixels, uint32_t width, uint32_t height,
+                                 int x, int y, int size, uint32_t rgba, const char *text )
+{
+    TTF_Font *font;
+    SDL_Color col;
+    SDL_Surface *raw, *conv;
+    int tw = 0, th = 0, row, col_x;
+
+    (void)ctx;
+    if (!text || !text[0]) return 0;
+    font = deko_loading_font( size );
+    if (!font) return 0;
+    if (y >= (int)height)
+    {
+        if (TTF_SizeUTF8( font, text, &tw, &th ) != 0) return 0;
+        return tw;
+    }
+    col.r = (Uint8)(rgba & 0xFFu);
+    col.g = (Uint8)((rgba >> 8) & 0xFFu);
+    col.b = (Uint8)((rgba >> 16) & 0xFFu);
+    col.a = 255;
+    raw = TTF_RenderUTF8_Blended( font, text, col );
+    if (!raw) return 0;
+    conv = SDL_ConvertSurfaceFormat( raw, SDL_PIXELFORMAT_RGBA32, 0 );
+    SDL_FreeSurface( raw );
+    if (!conv) return 0;
+    tw = conv->w;
+    for (row = 0; row < conv->h; row++)
+    {
+        int dy = y + row;
+        const uint32_t *src;
+        if (dy < 0 || dy >= (int)height) continue;
+        src = (const uint32_t *)((const unsigned char *)conv->pixels + (size_t)row * (size_t)conv->pitch);
+        for (col_x = 0; col_x < conv->w; col_x++)
+        {
+            int dx = x + col_x;
+            uint32_t s, d, a, ia, r, g, b;
+            if (dx < 0 || dx >= (int)width) continue;
+            s = src[col_x];
+            a = (s >> 24) & 0xFFu;
+            if (!a) continue;
+            if (a == 255u)
+            {
+                pixels[(size_t)dy * width + (size_t)dx] = s;
+                continue;
+            }
+            d = pixels[(size_t)dy * width + (size_t)dx];
+            ia = 255u - a;
+            r = (((d & 0xFFu) * ia) + ((s & 0xFFu) * a)) / 255u;
+            g = ((((d >> 8) & 0xFFu) * ia) + (((s >> 8) & 0xFFu) * a)) / 255u;
+            b = ((((d >> 16) & 0xFFu) * ia) + (((s >> 16) & 0xFFu) * a)) / 255u;
+            pixels[(size_t)dy * width + (size_t)dx] = deko3d_rgba( r, g, b, 255u );
+        }
+    }
+    SDL_FreeSurface( conv );
+    return tw;
+}
+#endif
+
+void deko3d_backend_show_loading( const struct deko3d_loading_stats *stats, int force )
+{
+#ifdef WINE_NX_DEKO3D
+    uint32_t w, h;
+    uint64_t now_ns;
+    int slot;
+    DkImageView dst_view;
+    DkCopyBuf src_buf;
+    DkImageRect dst_rect;
+    DkCmdList list;
+
+    if (!stats || !deko_swapchain || !deko_cmdbuf || !deko_queue) return;
+    /* Do not clobber an in-progress game frame command buffer. */
+    if (deko_frame_slot >= 0) return;
+
+    now_ns = armTicksToNs( armGetSystemTick() );
+    if (!force && deko_loading_last_ns && (now_ns - deko_loading_last_ns) < 60000000ULL)
+        return;
+
+    w = backend_state.swapchain_width;
+    h = backend_state.swapchain_height;
+    if (!w || !h) return;
+
+    if (!deko_loading_mem)
+    {
+        DkMemBlockMaker maker;
+        uint32_t bytes = align_up( w * h * 4u, DK_MEMBLOCK_ALIGNMENT );
+        dkMemBlockMakerDefaults( &maker, deko_device, bytes );
+        maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        deko_loading_mem = dkMemBlockCreate( &maker );
+        if (!deko_loading_mem) return;
+    }
+
+    deko3d_loading_compose( (uint32_t *)dkMemBlockGetCpuAddr( deko_loading_mem ),
+                            w, h, stats, deko_loading_text_cb, NULL );
+
+    slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
+    dkCmdBufClear( deko_cmdbuf );
+    dkImageViewDefaults( &dst_view, &deko_color_imgs[slot] );
+    src_buf.addr = dkMemBlockGetGpuAddr( deko_loading_mem );
+    src_buf.rowLength = w * 4u;
+    src_buf.imageHeight = h;
+    dst_rect.x = 0;
+    dst_rect.y = 0;
+    dst_rect.z = 0;
+    dst_rect.width = w;
+    dst_rect.height = h;
+    dst_rect.depth = 1;
+    dkCmdBufCopyBufferToImage( deko_cmdbuf, &src_buf, &dst_view, &dst_rect, 0 );
+    dkCmdBufBarrier( deko_cmdbuf, DkBarrier_Full, 0 );
+    list = dkCmdBufFinishList( deko_cmdbuf );
+    dkQueueSubmitCommands( deko_queue, list );
+    dkQueuePresentImage( deko_queue, deko_swapchain, slot );
+    dkQueueWaitIdle( deko_queue );
+    deko_loading_last_ns = now_ns;
+#else
+    (void)stats;
+    (void)force;
+#endif
 }
 
 int deko3d_backend_init( const char *runtime_dir )

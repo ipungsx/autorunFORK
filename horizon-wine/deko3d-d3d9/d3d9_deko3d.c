@@ -107,6 +107,16 @@ struct d3d9_deko_texture
     size_t staging_size;
 };
 
+#define DEKO_MAX_STAGES 16
+#define DEKO_MAX_STREAMS 16
+
+struct d3d9_deko_stream
+{
+    IDirect3DVertexBuffer9 *vb;
+    UINT offset;
+    UINT stride;
+};
+
 struct d3d9_deko_device
 {
     IDirect3DDevice9Vtbl *lpVtbl;
@@ -118,12 +128,24 @@ struct d3d9_deko_device
     uint32_t width;
     uint32_t height;
     D3DVIEWPORT9 viewport;
+    D3DPRESENT_PARAMETERS pp;
     struct d3d9_deko_surface *backbuffer;
     struct d3d9_deko_surface *rt[4];
     struct d3d9_deko_surface *depth_stencil;
     struct d3d9_deko_vdecl *vdecl;
     struct d3d9_deko_shader *vs;
     struct d3d9_deko_shader *ps;
+    IDirect3DIndexBuffer9 *indices;
+    IDirect3DBaseTexture9 *textures[DEKO_MAX_STAGES];
+    struct d3d9_deko_stream streams[DEKO_MAX_STREAMS];
+    DWORD fvf;
+    DWORD render_states[256];
+    DWORD sampler_states[DEKO_MAX_STAGES][16];
+    DWORD tss[DEKO_MAX_STAGES][33];
+    D3DMATRIX transforms[512];
+    D3DMATERIAL9 material;
+    RECT scissor;
+    BOOL in_state_block;
 };
 
 struct d3d9_deko_obj
@@ -133,7 +155,16 @@ struct d3d9_deko_obj
     struct nx_deko3d_caps_params caps;
 };
 
-static HRESULT WINAPI common_stub_ok( void *iface ) { (void)iface; return D3D_OK; }
+/* Simple ref-counted object used for swap chains, state blocks and other
+ * interfaces whose methods only need correct prototypes, not real work. */
+struct d3d9_deko_simple
+{
+    const void *lpVtbl;
+    LONG refcount;
+    struct d3d9_deko_device *device;
+};
+
+#include "d3d9_stubs.h"
 
 /* --- Surface COM object (IDirect3DSurface9) --- */
 
@@ -202,9 +233,7 @@ static IDirect3DSurface9Vtbl g_surf_vtbl;
 
 static void init_surface_vtbl( void )
 {
-    void **slots = (void **)&g_surf_vtbl;
-    size_t i;
-    for (i = 0; i < sizeof(g_surf_vtbl) / sizeof(void *); i++) slots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DSurface9( &g_surf_vtbl );
     g_surf_vtbl.QueryInterface = deko_surf_QueryInterface;
     g_surf_vtbl.AddRef = deko_surf_AddRef;
     g_surf_vtbl.Release = deko_surf_Release;
@@ -279,9 +308,7 @@ static IDirect3DVertexDeclaration9Vtbl g_vdecl_vtbl;
 
 static void init_vdecl_vtbl( void )
 {
-    void **slots = (void **)&g_vdecl_vtbl;
-    size_t i;
-    for (i = 0; i < sizeof(g_vdecl_vtbl) / sizeof(void *); i++) slots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DVertexDeclaration9( &g_vdecl_vtbl );
     g_vdecl_vtbl.QueryInterface = deko_vdecl_QueryInterface;
     g_vdecl_vtbl.AddRef = deko_vdecl_AddRef;
     g_vdecl_vtbl.Release = deko_vdecl_Release;
@@ -352,9 +379,7 @@ static IDirect3DQuery9Vtbl g_query_vtbl;
 
 static void init_query_vtbl( void )
 {
-    void **slots = (void **)&g_query_vtbl;
-    size_t i;
-    for (i = 0; i < sizeof(g_query_vtbl) / sizeof(void *); i++) slots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DQuery9( &g_query_vtbl );
     g_query_vtbl.QueryInterface = deko_query_QueryInterface;
     g_query_vtbl.AddRef = deko_query_AddRef;
     g_query_vtbl.Release = deko_query_Release;
@@ -492,12 +517,8 @@ static IDirect3DIndexBuffer9Vtbl g_ib_vtbl;
 
 static void init_buffer_vtbls( void )
 {
-    void **vslots = (void **)&g_vb_vtbl;
-    void **islots = (void **)&g_ib_vtbl;
-    size_t i;
-
-    for (i = 0; i < sizeof(g_vb_vtbl) / sizeof(void *); i++) vslots[i] = (void *)common_stub_ok;
-    for (i = 0; i < sizeof(g_ib_vtbl) / sizeof(void *); i++) islots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DVertexBuffer9( &g_vb_vtbl );
+    gstub_fill_IDirect3DIndexBuffer9( &g_ib_vtbl );
 
     g_vb_vtbl.QueryInterface = (void *)deko_buf_QueryInterface;
     g_vb_vtbl.AddRef = (void *)deko_buf_AddRef;
@@ -604,9 +625,7 @@ static IDirect3DTexture9Vtbl g_tex_vtbl;
 
 static void init_texture_vtbl( void )
 {
-    void **slots = (void **)&g_tex_vtbl;
-    size_t i;
-    for (i = 0; i < sizeof(g_tex_vtbl) / sizeof(void *); i++) slots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DTexture9( &g_tex_vtbl );
     g_tex_vtbl.QueryInterface = deko_tex_QueryInterface;
     g_tex_vtbl.AddRef = deko_tex_AddRef;
     g_tex_vtbl.Release = deko_tex_Release;
@@ -941,7 +960,16 @@ static HRESULT WINAPI dev_SetRenderState( IDirect3DDevice9 *iface, D3DRENDERSTAT
 {
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     struct nx_deko3d_render_state_params params = { d->device_id, (uint32_t)state, (uint32_t)value };
+    if ((uint32_t)state < 256u) d->render_states[state] = value;
     return deko3d_call( nx_deko3d_set_render_state, &params ) == 0 ? D3D_OK : D3DERR_INVALIDCALL;
+}
+
+static HRESULT WINAPI dev_GetRenderState( IDirect3DDevice9 *iface, D3DRENDERSTATETYPE state, DWORD *value )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!value) return D3DERR_INVALIDCALL;
+    *value = ((uint32_t)state < 256u) ? d->render_states[state] : 0;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_SetTexture( IDirect3DDevice9 *iface, DWORD stage, IDirect3DBaseTexture9 *tex )
@@ -949,7 +977,17 @@ static HRESULT WINAPI dev_SetTexture( IDirect3DDevice9 *iface, DWORD stage, IDir
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     struct d3d9_deko_texture *t = (struct d3d9_deko_texture *)tex;
     struct nx_deko3d_bind_texture_params params = { d->device_id, stage, t ? t->texture_id : 0 };
+    if (stage < DEKO_MAX_STAGES) d->textures[stage] = tex;
     return deko3d_call( nx_deko3d_set_texture, &params ) == 0 ? D3D_OK : D3DERR_INVALIDCALL;
+}
+
+static HRESULT WINAPI dev_GetTexture( IDirect3DDevice9 *iface, DWORD stage, IDirect3DBaseTexture9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (stage < DEKO_MAX_STAGES) ? d->textures[stage] : NULL;
+    if (*out) IDirect3DBaseTexture9_AddRef( *out );
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_DrawPrimitive( IDirect3DDevice9 *iface, D3DPRIMITIVETYPE type,
@@ -1021,7 +1059,25 @@ static HRESULT WINAPI dev_SetStreamSource( IDirect3DDevice9 *iface, UINT stream,
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     struct d3d9_deko_buffer *b = (struct d3d9_deko_buffer *)vb;
     struct nx_deko3d_bind_stream_params params = { d->device_id, stream, b ? b->buffer_id : 0, offset, stride };
+    if (stream < DEKO_MAX_STREAMS)
+    {
+        d->streams[stream].vb = vb;
+        d->streams[stream].offset = offset;
+        d->streams[stream].stride = stride;
+    }
     return deko3d_call( nx_deko3d_set_stream_source, &params ) == 0 ? D3D_OK : D3DERR_INVALIDCALL;
+}
+
+static HRESULT WINAPI dev_GetStreamSource( IDirect3DDevice9 *iface, UINT stream,
+                                           IDirect3DVertexBuffer9 **out, UINT *offset, UINT *stride )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out || stream >= DEKO_MAX_STREAMS) return D3DERR_INVALIDCALL;
+    *out = d->streams[stream].vb;
+    if (*out) IDirect3DVertexBuffer9_AddRef( *out );
+    if (offset) *offset = d->streams[stream].offset;
+    if (stride) *stride = d->streams[stream].stride;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_SetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuffer9 *ib )
@@ -1029,7 +1085,17 @@ static HRESULT WINAPI dev_SetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuf
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     struct d3d9_deko_buffer *b = (struct d3d9_deko_buffer *)ib;
     struct nx_deko3d_bind_indices_params params = { d->device_id, b ? b->buffer_id : 0 };
+    d->indices = ib;
     return deko3d_call( nx_deko3d_set_indices, &params ) == 0 ? D3D_OK : D3DERR_INVALIDCALL;
+}
+
+static HRESULT WINAPI dev_GetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuffer9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = d->indices;
+    if (*out) IDirect3DIndexBuffer9_AddRef( *out );
+    return D3D_OK;
 }
 
 static size_t d3d9_shader_bytecode_size( const DWORD *func )
@@ -1080,6 +1146,15 @@ static HRESULT WINAPI dev_SetVertexShader( IDirect3DDevice9 *iface, IDirect3DVer
     return D3D_OK;
 }
 
+static HRESULT WINAPI dev_GetVertexShader( IDirect3DDevice9 *iface, IDirect3DVertexShader9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DVertexShader9 *)d->vs;
+    if (*out) IDirect3DVertexShader9_AddRef( *out );
+    return D3D_OK;
+}
+
 static HRESULT WINAPI dev_SetVertexShaderConstantF( IDirect3DDevice9 *iface, UINT start,
                                                     const float *data, UINT count )
 {
@@ -1100,6 +1175,15 @@ static HRESULT WINAPI dev_SetPixelShader( IDirect3DDevice9 *iface, IDirect3DPixe
 {
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     d->ps = (struct d3d9_deko_shader *)shader;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetPixelShader( IDirect3DDevice9 *iface, IDirect3DPixelShader9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DPixelShader9 *)d->ps;
+    if (*out) IDirect3DPixelShader9_AddRef( *out );
     return D3D_OK;
 }
 
@@ -1127,14 +1211,279 @@ static HRESULT WINAPI dev_CreateQuery( IDirect3DDevice9 *iface, D3DQUERYTYPE typ
     return D3D_OK;
 }
 
+/* --- Simple COM objects (SwapChain, StateBlock, CubeTexture, VolumeTexture) --- */
+
+static HRESULT WINAPI simple_QueryInterface( void *iface, REFIID riid, void **out )
+{
+    struct d3d9_deko_simple *s = iface;
+    (void)riid;
+    if (!out) return E_POINTER;
+    InterlockedIncrement( &s->refcount );
+    *out = s;
+    return S_OK;
+}
+
+static ULONG WINAPI simple_AddRef( void *iface )
+{
+    struct d3d9_deko_simple *s = iface;
+    return (ULONG)InterlockedIncrement( &s->refcount );
+}
+
+static ULONG WINAPI simple_Release( void *iface )
+{
+    struct d3d9_deko_simple *s = iface;
+    LONG ref = InterlockedDecrement( &s->refcount );
+    if (!ref) free( s );
+    return (ULONG)ref;
+}
+
+static HRESULT WINAPI sc_Present( IDirect3DSwapChain9 *iface, const RECT *src, const RECT *dst,
+                                  HWND wnd, const RGNDATA *dirty, DWORD flags )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    (void)flags;
+    return dev_Present( (IDirect3DDevice9 *)s->device, src, dst, wnd, dirty );
+}
+
+static HRESULT WINAPI sc_GetBackBuffer( IDirect3DSwapChain9 *iface, UINT idx, D3DBACKBUFFER_TYPE type,
+                                        IDirect3DSurface9 **out )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    return dev_GetBackBuffer( (IDirect3DDevice9 *)s->device, 0, idx, type, out );
+}
+
+static HRESULT WINAPI sc_GetPresentParameters( IDirect3DSwapChain9 *iface, D3DPRESENT_PARAMETERS *pp )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    if (!pp || !s->device) return D3DERR_INVALIDCALL;
+    *pp = s->device->pp;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI cube_GetCubeMapSurface( IDirect3DCubeTexture9 *iface, D3DCUBEMAP_FACES face,
+                                              UINT level, IDirect3DSurface9 **out )
+{
+    (void)iface; (void)face; (void)level;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DSurface9 *)create_surface_obj( 64, 64, D3DFMT_A8R8G8B8, 0, D3DPOOL_DEFAULT );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static IDirect3DSwapChain9Vtbl g_sc_vtbl;
+static IDirect3DStateBlock9Vtbl g_sb_vtbl;
+static IDirect3DCubeTexture9Vtbl g_cube_vtbl;
+static IDirect3DVolumeTexture9Vtbl g_voltex_vtbl;
+
+static struct d3d9_deko_simple *create_simple_obj( const void *vtbl, struct d3d9_deko_device *dev )
+{
+    struct d3d9_deko_simple *s = calloc( 1, sizeof(*s) );
+    if (!s) return NULL;
+    s->lpVtbl = vtbl;
+    s->refcount = 1;
+    s->device = dev;
+    return s;
+}
+
+static HRESULT WINAPI dev_GetSwapChain( IDirect3DDevice9 *iface, UINT idx, IDirect3DSwapChain9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!out || idx != 0) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DSwapChain9 *)create_simple_obj( &g_sc_vtbl, d );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static UINT WINAPI dev_GetNumberOfSwapChains( IDirect3DDevice9 *iface )
+{
+    (void)iface;
+    return 1;
+}
+
+static HRESULT WINAPI dev_Reset( IDirect3DDevice9 *iface, D3DPRESENT_PARAMETERS *pp )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (pp)
+    {
+        d->pp = *pp;
+        if (pp->BackBufferWidth) d->width = pp->BackBufferWidth;
+        if (pp->BackBufferHeight) d->height = pp->BackBufferHeight;
+        d->viewport.X = 0;
+        d->viewport.Y = 0;
+        d->viewport.Width = d->width;
+        d->viewport.Height = d->height;
+        d->viewport.MinZ = 0.0f;
+        d->viewport.MaxZ = 1.0f;
+    }
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_CreateCubeTexture( IDirect3DDevice9 *iface, UINT edge, UINT levels, DWORD usage,
+                                             D3DFORMAT fmt, D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared )
+{
+    (void)edge; (void)levels; (void)usage; (void)fmt; (void)pool; (void)shared;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DCubeTexture9 *)create_simple_obj( &g_cube_vtbl, (struct d3d9_deko_device *)iface );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI dev_CreateVolumeTexture( IDirect3DDevice9 *iface, UINT w, UINT h, UINT depth, UINT levels,
+                                               DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
+                                               IDirect3DVolumeTexture9 **out, HANDLE *shared )
+{
+    (void)w; (void)h; (void)depth; (void)levels; (void)usage; (void)fmt; (void)pool; (void)shared;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DVolumeTexture9 *)create_simple_obj( &g_voltex_vtbl, (struct d3d9_deko_device *)iface );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI dev_CreateStateBlock( IDirect3DDevice9 *iface, D3DSTATEBLOCKTYPE type,
+                                            IDirect3DStateBlock9 **out )
+{
+    (void)type;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DStateBlock9 *)create_simple_obj( &g_sb_vtbl, (struct d3d9_deko_device *)iface );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI dev_BeginStateBlock( IDirect3DDevice9 *iface )
+{
+    ((struct d3d9_deko_device *)iface)->in_state_block = TRUE;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_EndStateBlock( IDirect3DDevice9 *iface, IDirect3DStateBlock9 **out )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    d->in_state_block = FALSE;
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = (IDirect3DStateBlock9 *)create_simple_obj( &g_sb_vtbl, d );
+    return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI dev_SetTransform( IDirect3DDevice9 *iface, D3DTRANSFORMSTATETYPE state, const D3DMATRIX *mat )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!mat) return D3DERR_INVALIDCALL;
+    if ((uint32_t)state < 512u) d->transforms[state] = *mat;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetTransform( IDirect3DDevice9 *iface, D3DTRANSFORMSTATETYPE state, D3DMATRIX *mat )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!mat) return D3DERR_INVALIDCALL;
+    if ((uint32_t)state < 512u) *mat = d->transforms[state];
+    else memset( mat, 0, sizeof(*mat) );
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_SetMaterial( IDirect3DDevice9 *iface, const D3DMATERIAL9 *mat )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!mat) return D3DERR_INVALIDCALL;
+    d->material = *mat;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetMaterial( IDirect3DDevice9 *iface, D3DMATERIAL9 *mat )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!mat) return D3DERR_INVALIDCALL;
+    *mat = d->material;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_SetTextureStageState( IDirect3DDevice9 *iface, DWORD stage,
+                                                D3DTEXTURESTAGESTATETYPE type, DWORD value )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (stage < DEKO_MAX_STAGES && (uint32_t)type < 33u) d->tss[stage][type] = value;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetTextureStageState( IDirect3DDevice9 *iface, DWORD stage,
+                                                D3DTEXTURESTAGESTATETYPE type, DWORD *value )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!value) return D3DERR_INVALIDCALL;
+    *value = (stage < DEKO_MAX_STAGES && (uint32_t)type < 33u) ? d->tss[stage][type] : 0;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_SetSamplerState( IDirect3DDevice9 *iface, DWORD sampler,
+                                           D3DSAMPLERSTATETYPE type, DWORD value )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (sampler < DEKO_MAX_STAGES && (uint32_t)type < 16u) d->sampler_states[sampler][type] = value;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetSamplerState( IDirect3DDevice9 *iface, DWORD sampler,
+                                           D3DSAMPLERSTATETYPE type, DWORD *value )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!value) return D3DERR_INVALIDCALL;
+    *value = (sampler < DEKO_MAX_STAGES && (uint32_t)type < 16u) ? d->sampler_states[sampler][type] : 0;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_SetFVF( IDirect3DDevice9 *iface, DWORD fvf )
+{
+    ((struct d3d9_deko_device *)iface)->fvf = fvf;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetFVF( IDirect3DDevice9 *iface, DWORD *fvf )
+{
+    if (!fvf) return D3DERR_INVALIDCALL;
+    *fvf = ((struct d3d9_deko_device *)iface)->fvf;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_SetScissorRect( IDirect3DDevice9 *iface, const RECT *rect )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!rect) return D3DERR_INVALIDCALL;
+    d->scissor = *rect;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_GetScissorRect( IDirect3DDevice9 *iface, RECT *rect )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    if (!rect) return D3DERR_INVALIDCALL;
+    *rect = d->scissor;
+    return D3D_OK;
+}
+
 static IDirect3DDevice9Vtbl g_device_vtbl;
 
 static void init_device_vtbl( void )
 {
-    void **slots = (void **)&g_device_vtbl;
-    size_t i, count = sizeof(g_device_vtbl) / sizeof(void *);
+    gstub_fill_IDirect3DSwapChain9( &g_sc_vtbl );
+    g_sc_vtbl.QueryInterface = (void *)simple_QueryInterface;
+    g_sc_vtbl.AddRef = (void *)simple_AddRef;
+    g_sc_vtbl.Release = (void *)simple_Release;
+    g_sc_vtbl.Present = sc_Present;
+    g_sc_vtbl.GetBackBuffer = sc_GetBackBuffer;
+    g_sc_vtbl.GetPresentParameters = sc_GetPresentParameters;
 
-    for (i = 0; i < count; i++) slots[i] = (void *)common_stub_ok;
+    gstub_fill_IDirect3DStateBlock9( &g_sb_vtbl );
+    g_sb_vtbl.QueryInterface = (void *)simple_QueryInterface;
+    g_sb_vtbl.AddRef = (void *)simple_AddRef;
+    g_sb_vtbl.Release = (void *)simple_Release;
+
+    gstub_fill_IDirect3DCubeTexture9( &g_cube_vtbl );
+    g_cube_vtbl.QueryInterface = (void *)simple_QueryInterface;
+    g_cube_vtbl.AddRef = (void *)simple_AddRef;
+    g_cube_vtbl.Release = (void *)simple_Release;
+    g_cube_vtbl.GetCubeMapSurface = cube_GetCubeMapSurface;
+
+    gstub_fill_IDirect3DVolumeTexture9( &g_voltex_vtbl );
+    g_voltex_vtbl.QueryInterface = (void *)simple_QueryInterface;
+    g_voltex_vtbl.AddRef = (void *)simple_AddRef;
+    g_voltex_vtbl.Release = (void *)simple_Release;
+
+    gstub_fill_IDirect3DDevice9( &g_device_vtbl );
     g_device_vtbl.QueryInterface = dev_QueryInterface;
     g_device_vtbl.AddRef = dev_AddRef;
     g_device_vtbl.Release = dev_Release;
@@ -1144,9 +1493,14 @@ static void init_device_vtbl( void )
     g_device_vtbl.GetDeviceCaps = dev_GetDeviceCaps;
     g_device_vtbl.GetDisplayMode = dev_GetDisplayMode;
     g_device_vtbl.GetCreationParameters = dev_GetCreationParameters;
+    g_device_vtbl.GetSwapChain = dev_GetSwapChain;
+    g_device_vtbl.GetNumberOfSwapChains = dev_GetNumberOfSwapChains;
+    g_device_vtbl.Reset = dev_Reset;
     g_device_vtbl.Present = dev_Present;
     g_device_vtbl.GetBackBuffer = dev_GetBackBuffer;
     g_device_vtbl.CreateTexture = dev_CreateTexture;
+    g_device_vtbl.CreateVolumeTexture = dev_CreateVolumeTexture;
+    g_device_vtbl.CreateCubeTexture = dev_CreateCubeTexture;
     g_device_vtbl.CreateVertexBuffer = dev_CreateVertexBuffer;
     g_device_vtbl.CreateIndexBuffer = dev_CreateIndexBuffer;
     g_device_vtbl.CreateRenderTarget = dev_CreateRenderTarget;
@@ -1159,22 +1513,43 @@ static void init_device_vtbl( void )
     g_device_vtbl.BeginScene = dev_BeginScene;
     g_device_vtbl.EndScene = dev_EndScene;
     g_device_vtbl.Clear = dev_Clear;
+    g_device_vtbl.SetTransform = dev_SetTransform;
+    g_device_vtbl.GetTransform = dev_GetTransform;
     g_device_vtbl.SetViewport = dev_SetViewport;
     g_device_vtbl.GetViewport = dev_GetViewport;
+    g_device_vtbl.SetMaterial = dev_SetMaterial;
+    g_device_vtbl.GetMaterial = dev_GetMaterial;
     g_device_vtbl.SetRenderState = dev_SetRenderState;
+    g_device_vtbl.GetRenderState = dev_GetRenderState;
+    g_device_vtbl.CreateStateBlock = dev_CreateStateBlock;
+    g_device_vtbl.BeginStateBlock = dev_BeginStateBlock;
+    g_device_vtbl.EndStateBlock = dev_EndStateBlock;
     g_device_vtbl.SetTexture = dev_SetTexture;
+    g_device_vtbl.GetTexture = dev_GetTexture;
+    g_device_vtbl.SetTextureStageState = dev_SetTextureStageState;
+    g_device_vtbl.GetTextureStageState = dev_GetTextureStageState;
+    g_device_vtbl.SetSamplerState = dev_SetSamplerState;
+    g_device_vtbl.GetSamplerState = dev_GetSamplerState;
+    g_device_vtbl.SetScissorRect = dev_SetScissorRect;
+    g_device_vtbl.GetScissorRect = dev_GetScissorRect;
     g_device_vtbl.DrawPrimitive = dev_DrawPrimitive;
     g_device_vtbl.DrawIndexedPrimitive = dev_DrawIndexedPrimitive;
     g_device_vtbl.CreateVertexDeclaration = dev_CreateVertexDeclaration;
     g_device_vtbl.SetVertexDeclaration = dev_SetVertexDeclaration;
     g_device_vtbl.GetVertexDeclaration = dev_GetVertexDeclaration;
+    g_device_vtbl.SetFVF = dev_SetFVF;
+    g_device_vtbl.GetFVF = dev_GetFVF;
     g_device_vtbl.SetStreamSource = dev_SetStreamSource;
+    g_device_vtbl.GetStreamSource = dev_GetStreamSource;
     g_device_vtbl.SetIndices = dev_SetIndices;
+    g_device_vtbl.GetIndices = dev_GetIndices;
     g_device_vtbl.CreateVertexShader = dev_CreateVertexShader;
     g_device_vtbl.SetVertexShader = dev_SetVertexShader;
+    g_device_vtbl.GetVertexShader = dev_GetVertexShader;
     g_device_vtbl.SetVertexShaderConstantF = dev_SetVertexShaderConstantF;
     g_device_vtbl.CreatePixelShader = dev_CreatePixelShader;
     g_device_vtbl.SetPixelShader = dev_SetPixelShader;
+    g_device_vtbl.GetPixelShader = dev_GetPixelShader;
     g_device_vtbl.SetPixelShaderConstantF = dev_SetPixelShaderConstantF;
     g_device_vtbl.CreateQuery = dev_CreateQuery;
 }
@@ -1302,6 +1677,20 @@ static HRESULT WINAPI d3d9_CreateDevice( IDirect3D9 *iface, UINT adapter, D3DDEV
     dev->focus_wnd = focus;
     dev->behavior_flags = flags;
     dev->device_id = params.device_id;
+    dev->pp = *pp;
+    dev->pp.BackBufferWidth = params.width;
+    dev->pp.BackBufferHeight = params.height;
+    if (!dev->pp.BackBufferCount) dev->pp.BackBufferCount = 1;
+    dev->scissor.right = (LONG)params.width;
+    dev->scissor.bottom = (LONG)params.height;
+    {
+        unsigned int i;
+        for (i = 0; i < 512; i++)
+        {
+            dev->transforms[i]._11 = dev->transforms[i]._22 = 1.0f;
+            dev->transforms[i]._33 = dev->transforms[i]._44 = 1.0f;
+        }
+    }
     dev->width = params.width;
     dev->height = params.height;
     dev->viewport.X = 0;
@@ -1352,9 +1741,12 @@ IDirect3D9 *WINAPI Direct3DCreate9( UINT sdk_version )
 
 HRESULT WINAPI Direct3DCreate9Ex( UINT sdk_version, IDirect3D9Ex **out )
 {
+    (void)sdk_version;
     if (!out) return D3DERR_INVALIDCALL;
-    *out = (IDirect3D9Ex *)Direct3DCreate9( sdk_version );
-    return *out ? D3D_OK : D3DERR_NOTAVAILABLE;
+    /* IDirect3D9Ex is not implemented; returning a plain IDirect3D9 here would
+     * leave the Ex vtable slots pointing past the end of the table. */
+    *out = NULL;
+    return D3DERR_NOTAVAILABLE;
 }
 
 int WINAPI D3DPERF_BeginEvent( D3DCOLOR col, LPCWSTR name ) { (void)col; (void)name; return 0; }
