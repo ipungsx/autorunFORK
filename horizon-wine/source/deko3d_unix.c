@@ -416,6 +416,7 @@ static NTSTATUS nx_deko3d_set_render_state_unix( void *args )
         return STATUS_INVALID_HANDLE;
     }
     if (params->state < 256) slot->render_states[params->state] = params->value;
+    deko3d_backend_set_render_state( params->state, params->value );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }

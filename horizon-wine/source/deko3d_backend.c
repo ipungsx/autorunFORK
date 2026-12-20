@@ -82,6 +82,8 @@ static int deko_has_vbo;
 static int deko_has_ibo;
 static uint32_t deko_draws_submitted;
 static uint32_t deko_draws_skipped;
+static DkDepthStencilState deko_ds_state;
+static int deko_ds_initialized;
 #endif
 
 static int make_directory( const char *path )
@@ -361,18 +363,30 @@ int deko3d_backend_begin_frame( void )
         DkRasterizerState rast;
         DkColorState color_state;
         DkColorWriteState color_write;
-        DkDepthStencilState ds_state;
         DkVtxAttribState fallback_attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
         uint32_t s;
 
         deko_has_vs = 0;
         deko_has_ps = 0;
 
+        if (!deko_ds_initialized)
+        {
+            dkDepthStencilStateDefaults( &deko_ds_state );
+            deko_ds_state.depthTestEnable = false;
+            deko_ds_state.depthWriteEnable = false;
+            deko_ds_state.depthCompareOp = DkCompareOp_Lequal;
+            deko_ds_initialized = 1;
+        }
+
         deko_frame_slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
         dkCmdBufClear( deko_cmdbuf );
+        dkCmdBufBarrier( deko_cmdbuf, DkBarrier_None,
+                         DkInvalidateFlags_Image | DkInvalidateFlags_Shader |
+                         DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache );
         dkImageViewDefaults( &color_view, &deko_color_imgs[deko_frame_slot] );
         dkImageViewDefaults( &depth_view, &deko_depth_img );
         dkCmdBufBindRenderTarget( deko_cmdbuf, &color_view, &depth_view );
+        dkCmdBufClearDepthStencil( deko_cmdbuf, true, 1.0f, 0xFFu, 0u );
         dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
         dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
 
@@ -387,11 +401,10 @@ int deko3d_backend_begin_frame( void )
         rast.cullMode = DkFace_None;
         dkColorStateDefaults( &color_state );
         dkColorWriteStateDefaults( &color_write );
-        dkDepthStencilStateDefaults( &ds_state );
         dkCmdBufBindRasterizerState( deko_cmdbuf, &rast );
         dkCmdBufBindColorState( deko_cmdbuf, &color_state );
         dkCmdBufBindColorWriteState( deko_cmdbuf, &color_write );
-        dkCmdBufBindDepthStencilState( deko_cmdbuf, &ds_state );
+        dkCmdBufBindDepthStencilState( deko_cmdbuf, &deko_ds_state );
         if (deko_vtx_attrib_count)
             dkCmdBufBindVtxAttribState( deko_cmdbuf, deko_vtx_attribs, deko_vtx_attrib_count );
         else
@@ -427,6 +440,40 @@ int deko3d_backend_begin_frame( void )
     }
 #endif
     return backend_state.swapchain_ready;
+}
+
+void deko3d_backend_set_render_state( uint32_t state, uint32_t value )
+{
+#ifdef WINE_NX_DEKO3D
+    int dirty = 0;
+    if (!deko_ds_initialized)
+    {
+        dkDepthStencilStateDefaults( &deko_ds_state );
+        deko_ds_state.depthTestEnable = false;
+        deko_ds_state.depthWriteEnable = false;
+        deko_ds_state.depthCompareOp = DkCompareOp_Lequal;
+        deko_ds_initialized = 1;
+    }
+    if (state == 7u) /* D3DRS_ZENABLE */
+    {
+        deko_ds_state.depthTestEnable = (value != 0u);
+        dirty = 1;
+    }
+    else if (state == 14u) /* D3DRS_ZWRITEENABLE */
+    {
+        deko_ds_state.depthWriteEnable = (value != 0u);
+        dirty = 1;
+    }
+    else if (state == 23u && value >= 1u && value <= 8u) /* D3DRS_ZFUNC */
+    {
+        deko_ds_state.depthCompareOp = (DkCompareOp)value;
+        dirty = 1;
+    }
+    if (dirty && deko_swapchain && deko_cmdbuf && deko_frame_slot >= 0)
+        dkCmdBufBindDepthStencilState( deko_cmdbuf, &deko_ds_state );
+#else
+    (void)state; (void)value;
+#endif
 }
 
 void deko3d_backend_clear( uint32_t flags, uint32_t color_argb, float z, uint32_t stencil )
@@ -669,7 +716,8 @@ int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t he
         dst_rect.height = height;
         dst_rect.depth = 1;
         dkCmdBufCopyBufferToImage( deko_upload_cmdbuf, &src_buf, &view, &dst_rect, 0 );
-        dkCmdBufBarrier( deko_upload_cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image );
+        dkCmdBufBarrier( deko_upload_cmdbuf, DkBarrier_Full,
+                         DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache );
         list = dkCmdBufFinishList( deko_upload_cmdbuf );
         dkQueueSubmitCommands( deko_queue, list );
         dkQueueWaitIdle( deko_queue );
@@ -767,12 +815,14 @@ void deko3d_backend_upload_constants( int is_pixel, const float *data, uint32_t 
     {
         uint32_t bytes = vec4_count * 16u;
         uint32_t offset = is_pixel ? 16384u : 0u;
+        DkGpuAddr ubo_addr;
         if (bytes > 16384u) bytes = 16384u;
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
-        memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_ubo_mem ) + offset, data, bytes );
+        ubo_addr = dkMemBlockGetGpuAddr( deko_ubo_mem ) + offset;
+        dkCmdBufPushConstants( deko_cmdbuf, ubo_addr, 16384u, 0, bytes, data );
         dkCmdBufBindUniformBuffer( deko_cmdbuf,
                                    is_pixel ? DkStage_Fragment : DkStage_Vertex, 0,
-                                   dkMemBlockGetGpuAddr( deko_ubo_mem ) + offset, bytes );
+                                   ubo_addr, 16384u );
     }
 #else
     (void)is_pixel; (void)data; (void)vec4_count;
@@ -938,13 +988,13 @@ void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
             if (using_ffp_vs && deko_ubo_mem)
             {
                 float vp_inv[4];
+                DkGpuAddr ffp_ubo = dkMemBlockGetGpuAddr( deko_ubo_mem ) + 32768u;
                 vp_inv[0] = backend_state.swapchain_width ? (2.0f / (float)backend_state.swapchain_width) : (2.0f / 1280.0f);
                 vp_inv[1] = backend_state.swapchain_height ? (2.0f / (float)backend_state.swapchain_height) : (2.0f / 720.0f);
                 vp_inv[2] = deko_ffp_has_diffuse ? 1.0f : 0.0f;
                 vp_inv[3] = deko_ffp_is_rhw ? 1.0f : 0.0f;
-                memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_ubo_mem ), vp_inv, sizeof(vp_inv) );
-                dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0,
-                                           dkMemBlockGetGpuAddr( deko_ubo_mem ), 256u );
+                dkCmdBufPushConstants( deko_cmdbuf, ffp_ubo, 256u, 0, sizeof(vp_inv), vp_inv );
+                dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0, ffp_ubo, 256u );
             }
             dkCmdBufBindShaders( deko_cmdbuf, DkStageFlag_GraphicsMask, list, count );
         }

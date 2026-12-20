@@ -34,6 +34,7 @@ void deko3d_backend_destroy_swapchain( void );
 int deko3d_backend_begin_frame( void );
 void deko3d_backend_clear( uint32_t flags, uint32_t color_argb, float z, uint32_t stencil );
 void deko3d_backend_set_viewport( float x, float y, float w, float h, float min_z, float max_z );
+void deko3d_backend_set_render_state( uint32_t state, uint32_t value );
 int deko3d_backend_upload_buffer( uint32_t slot_id, const void *data, size_t size, uint64_t *gpu_addr_out );
 void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size, uint32_t stride );
 void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit );
