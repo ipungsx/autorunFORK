@@ -42,6 +42,8 @@ void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size,
 void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit );
 struct nx_deko3d_vtx_attrib;
 void deko3d_backend_set_vertex_attribs( const struct nx_deko3d_vtx_attrib *attribs, uint32_t count );
+int deko3d_backend_alloc_render_target( uint32_t slot_id, uint32_t width, uint32_t height, uint32_t d3d_format );
+void deko3d_backend_set_render_target( uint32_t tex_slot_id );
 int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t height,
                                    uint32_t d3d_format, uint32_t pitch, const void *data, size_t size );
 void deko3d_backend_bind_texture( uint32_t stage, uint32_t slot_id );

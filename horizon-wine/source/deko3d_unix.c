@@ -305,11 +305,11 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
         }
         if (params->bytecode_size >= 8 && (params->bytecode_size & 3u) == 0)
         {
-            char *tmp = malloc( 32768 );
+            char *tmp = malloc( 262144 );
             if (tmp)
             {
                 if (deko3d_translate_d3d9_to_glsl( (const uint32_t *)bytecode,
-                                                   params->bytecode_size / 4u, tmp, 32768, NULL ))
+                                                   params->bytecode_size / 4u, tmp, 262144, NULL ))
                 {
                     glsl = tmp;
                     params->glsl_translated = 1;
@@ -358,6 +358,16 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
                         else
                         {
                             loading_stats.failed++;
+                            if (loading_stats.failed <= 5u)
+                            {
+                                char msg[256];
+                                snprintf( msg, sizeof(msg),
+                                          "[DEKO3D] uam FAILED %016llx (%s, glsl_len=%u, bc=%u)",
+                                          (unsigned long long)hash,
+                                          params->stage == NX_DEKO3D_STAGE_PIXEL ? "PS" : "VS",
+                                          (unsigned)strlen( glsl ), (unsigned)params->bytecode_size );
+                                deko3d_trace( msg );
+                            }
                         }
                         loading_stats.tick++;
                         deko3d_backend_show_loading( &loading_stats, 0 );
@@ -379,6 +389,16 @@ static NTSTATUS nx_deko3d_create_shader_unix( void *args )
                 else
                 {
                     loading_stats.failed++;
+                    if (loading_stats.failed <= 5u)
+                    {
+                        char msg[192];
+                        snprintf( msg, sizeof(msg),
+                                  "[DEKO3D] translate FAILED %016llx (%s, bc=%u)",
+                                  (unsigned long long)hash,
+                                  params->stage == NX_DEKO3D_STAGE_PIXEL ? "PS" : "VS",
+                                  (unsigned)params->bytecode_size );
+                        deko3d_trace( msg );
+                    }
                     free( tmp );
                 }
             }
@@ -588,6 +608,8 @@ static NTSTATUS nx_deko3d_create_texture_unix( void *args )
             texture_slots[i].format = params->format;
             texture_slots[i].usage = params->usage;
             params->texture_id = i + 1;
+            if (params->usage & 1u) /* D3DUSAGE_RENDERTARGET */
+                deko3d_backend_alloc_render_target( params->texture_id, params->width, params->height, params->format );
             pthread_mutex_unlock( &deko3d_mutex );
             return STATUS_SUCCESS;
         }
@@ -815,6 +837,23 @@ static NTSTATUS nx_deko3d_blit_surface_unix( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS nx_deko3d_set_render_target_unix( void *args )
+{
+    struct nx_deko3d_render_target_params *params = args;
+
+    if (!params) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    if (params->rt_index == 0)
+        deko3d_backend_set_render_target( params->texture_id );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t wine_nx_deko3d_wow64_unix_funcs[] =
 {
     nx_deko3d_query_caps_unix,
@@ -840,6 +879,7 @@ const unixlib_entry_t wine_nx_deko3d_wow64_unix_funcs[] =
     nx_deko3d_draw_indexed_primitive_unix,
     nx_deko3d_set_vertex_decl_unix,
     nx_deko3d_blit_surface_unix,
+    nx_deko3d_set_render_target_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_wow64_unix_count = ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs);
@@ -869,6 +909,7 @@ const unixlib_entry_t wine_nx_deko3d_unix_funcs[] =
     nx_deko3d_draw_indexed_primitive_unix,
     nx_deko3d_set_vertex_decl_unix,
     nx_deko3d_blit_surface_unix,
+    nx_deko3d_set_render_target_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_unix_count = ARRAY_SIZE(wine_nx_deko3d_unix_funcs);

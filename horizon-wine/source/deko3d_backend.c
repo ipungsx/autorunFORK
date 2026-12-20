@@ -26,7 +26,7 @@ static struct deko3d_backend_state backend_state;
 #define DEKO3D_CMD_POOL_SIZE       (2u * 1024u * 1024u)
 #define DEKO3D_UPLOAD_CMD_SIZE     (64u * 1024u)
 #define DEKO3D_UBO_POOL_SIZE       (64u * 1024u)
-#define DEKO3D_TEX_POOL_SIZE       (64u * 1024u * 1024u)
+#define DEKO3D_TEX_POOL_SIZE       (128u * 1024u * 1024u)
 #define DEKO3D_TEX_STAGE_SIZE      (8u * 1024u * 1024u)
 #define DEKO3D_MAX_GPU_SHADERS     2048u
 #define DEKO3D_MAX_GPU_TEXTURES    2048u
@@ -67,6 +67,8 @@ static uint32_t deko_tex_w[DEKO3D_MAX_GPU_TEXTURES];
 static uint32_t deko_tex_h[DEKO3D_MAX_GPU_TEXTURES];
 static uint32_t deko_tex_fmt[DEKO3D_MAX_GPU_TEXTURES];
 static int deko_tex_loaded[DEKO3D_MAX_GPU_TEXTURES];
+static int deko_tex_is_rt[DEKO3D_MAX_GPU_TEXTURES];
+static uint32_t deko_active_rt_tex;
 static uint64_t deko_loading_last_ns;
 static DkVtxBufferState deko_vbo_states[16];
 static uint64_t deko_vbo_addrs[16];
@@ -298,7 +300,7 @@ int deko3d_backend_available( void )
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size )
 {
     const unsigned char *bytes = (const unsigned char *)bytecode;
-    uint64_t hash = 14695981039346656037ULL ^ 0x0300000000000000ULL;
+    uint64_t hash = 14695981039346656037ULL ^ 0x0400000000000000ULL;
     size_t i;
 
     if (!bytes || !size) return 0;
@@ -986,6 +988,106 @@ void deko3d_backend_set_vertex_attribs( const struct nx_deko3d_vtx_attrib *attri
 #endif
 }
 
+int deko3d_backend_alloc_render_target( uint32_t slot_id, uint32_t width, uint32_t height, uint32_t d3d_format )
+{
+    if (!slot_id || !width || !height) return 0;
+
+#ifdef WINE_NX_DEKO3D
+    if (deko_device && deko_tex_mem && deko_desc_mem && slot_id <= DEKO3D_MAX_GPU_TEXTURES)
+    {
+        uint32_t idx = slot_id - 1u;
+        DkImageFormat dk_fmt = map_d3d9_tex_format( d3d_format );
+        DkImageLayoutMaker lm;
+        DkImageLayout layout;
+        DkImageView view;
+        DkImageDescriptor *img_descs;
+        uint32_t img_size, img_align, offset;
+
+        if (dk_fmt == DkImageFormat_RGBA_BC1 || dk_fmt == DkImageFormat_RGBA_BC2 ||
+            dk_fmt == DkImageFormat_RGBA_BC3)
+            dk_fmt = DkImageFormat_RGBA8_Unorm;
+
+        dkImageLayoutMakerDefaults( &lm, deko_device );
+        lm.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+        lm.format = dk_fmt;
+        lm.dimensions[0] = width;
+        lm.dimensions[1] = height;
+        dkImageLayoutInitialize( &layout, &lm );
+        img_size = (uint32_t)dkImageLayoutGetSize( &layout );
+        img_align = dkImageLayoutGetAlignment( &layout );
+        if (img_align < 256u) img_align = 256u;
+        offset = align_up( deko_tex_cursor, img_align );
+        if (offset + img_size > DEKO3D_TEX_POOL_SIZE) return 0;
+
+        dkImageInitialize( &deko_textures[idx], &layout, deko_tex_mem, offset );
+        deko_tex_cursor = offset + img_size;
+        deko_tex_w[idx] = width;
+        deko_tex_h[idx] = height;
+        deko_tex_fmt[idx] = d3d_format;
+        deko_tex_loaded[idx] = 1;
+        deko_tex_is_rt[idx] = 1;
+
+        dkImageViewDefaults( &view, &deko_textures[idx] );
+        img_descs = (DkImageDescriptor *)dkMemBlockGetCpuAddr( deko_desc_mem );
+        dkImageDescriptorInitialize( &img_descs[idx], &view, false, false );
+        return 1;
+    }
+#else
+    (void)d3d_format;
+#endif
+    return 1;
+}
+
+void deko3d_backend_set_render_target( uint32_t tex_slot_id )
+{
+#ifdef WINE_NX_DEKO3D
+    if (!deko_swapchain || !deko_cmdbuf)
+    {
+        deko_active_rt_tex = tex_slot_id;
+        return;
+    }
+    if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+    dkCmdBufBarrier( deko_cmdbuf, DkBarrier_Full,
+                     DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache );
+    if (tex_slot_id && tex_slot_id <= DEKO3D_MAX_GPU_TEXTURES &&
+        deko_tex_loaded[tex_slot_id - 1u] && deko_tex_is_rt[tex_slot_id - 1u])
+    {
+        uint32_t idx = tex_slot_id - 1u;
+        DkImageView color_view, depth_view;
+        DkImageView const *depth_ptr = NULL;
+        DkViewport vp = { 0.0f, 0.0f, (float)deko_tex_w[idx], (float)deko_tex_h[idx], 0.0f, 1.0f };
+        DkScissor sc = { 0, 0, deko_tex_w[idx], deko_tex_h[idx] };
+
+        dkImageViewDefaults( &color_view, &deko_textures[idx] );
+        if (deko_tex_w[idx] <= backend_state.swapchain_width &&
+            deko_tex_h[idx] <= backend_state.swapchain_height)
+        {
+            dkImageViewDefaults( &depth_view, &deko_depth_img );
+            depth_ptr = &depth_view;
+        }
+        dkCmdBufBindRenderTarget( deko_cmdbuf, &color_view, depth_ptr );
+        dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
+        dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
+        deko_active_rt_tex = tex_slot_id;
+    }
+    else
+    {
+        DkImageView color_view, depth_view;
+        DkViewport vp = { 0.0f, 0.0f, (float)backend_state.swapchain_width, (float)backend_state.swapchain_height, 0.0f, 1.0f };
+        DkScissor sc = { 0, 0, backend_state.swapchain_width, backend_state.swapchain_height };
+
+        dkImageViewDefaults( &color_view, &deko_color_imgs[deko_frame_slot] );
+        dkImageViewDefaults( &depth_view, &deko_depth_img );
+        dkCmdBufBindRenderTarget( deko_cmdbuf, &color_view, &depth_view );
+        dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
+        dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
+        deko_active_rt_tex = 0;
+    }
+#else
+    (void)tex_slot_id;
+#endif
+}
+
 int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t height,
                                    uint32_t d3d_format, uint32_t pitch, const void *data, size_t size )
 {
@@ -1013,7 +1115,8 @@ int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t he
             DkImageDescriptor *img_descs;
 
             dkImageLayoutMakerDefaults( &lm, deko_device );
-            lm.flags = DkImageFlags_Usage2DEngine;
+            lm.flags = deko_tex_is_rt[idx] ? (DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)
+                                           : DkImageFlags_Usage2DEngine;
             lm.format = dk_fmt;
             lm.dimensions[0] = width;
             lm.dimensions[1] = height;
@@ -1632,8 +1735,10 @@ int deko3d_backend_init( const char *runtime_dir )
         deko_state_initialized = 0;
         deko_ffp_ready = 0;
         deko_ffp_tried = 0;
+        deko_active_rt_tex = 0;
         memset( deko_shader_loaded, 0, sizeof(deko_shader_loaded) );
         memset( deko_tex_loaded, 0, sizeof(deko_tex_loaded) );
+        memset( deko_tex_is_rt, 0, sizeof(deko_tex_is_rt) );
 
         dkDeviceMakerDefaults( &device_maker );
         deko_device = dkDeviceCreate( &device_maker );

@@ -73,6 +73,7 @@ struct d3d9_deko_surface
     LONG refcount;
     D3DSURFACE_DESC desc;
     uint32_t pitch;
+    uint32_t texture_id;
     unsigned char *staging;
 };
 
@@ -666,12 +667,16 @@ static HRESULT WINAPI deko_tex_GetLevelDesc( IDirect3DTexture9 *iface, UINT leve
 static HRESULT WINAPI deko_tex_GetSurfaceLevel( IDirect3DTexture9 *iface, UINT level, IDirect3DSurface9 **out )
 {
     struct d3d9_deko_texture *t = (struct d3d9_deko_texture *)iface;
+    struct d3d9_deko_surface *surf;
     UINT w, h;
     if (!out) return D3DERR_INVALIDCALL;
     w = (t->width >> level) ? (t->width >> level) : 1;
     h = (t->height >> level) ? (t->height >> level) : 1;
-    *out = (IDirect3DSurface9 *)create_surface_obj( w, h, (D3DFORMAT)t->format, 0, D3DPOOL_DEFAULT );
-    return *out ? D3D_OK : E_OUTOFMEMORY;
+    surf = create_surface_obj( w, h, (D3DFORMAT)t->format, 0, D3DPOOL_DEFAULT );
+    if (!surf) return E_OUTOFMEMORY;
+    if (level == 0) surf->texture_id = t->texture_id;
+    *out = (IDirect3DSurface9 *)surf;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI deko_tex_LockRect( IDirect3DTexture9 *iface, UINT level, D3DLOCKED_RECT *locked,
@@ -736,18 +741,83 @@ static void fill_caps( D3DCAPS9 *caps )
     caps->AdapterOrdinal = 0;
     caps->Caps = D3DCAPS_READ_SCANLINE;
     caps->Caps2 = D3DCAPS2_DYNAMICTEXTURES | D3DCAPS2_CANAUTOGENMIPMAP | D3DCAPS2_FULLSCREENGAMMA;
-    caps->DevCaps = D3DDEVCAPS_HWTRANSFORMANDLIGHT | D3DDEVCAPS_PUREDEVICE | D3DDEVCAPS_DRAWPRIMTLVERTEX;
-    caps->TextureCaps = D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_NONPOW2CONDITIONAL;
+    caps->Caps3 = D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD | D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
+    caps->PresentationIntervals = D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_IMMEDIATE;
+    caps->DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_EXECUTEVIDEOMEMORY |
+                    D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_TLVERTEXVIDEOMEMORY |
+                    D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX |
+                    D3DDEVCAPS_CANRENDERAFTERFLIP | D3DDEVCAPS_TEXTURENONLOCALVIDMEM |
+                    D3DDEVCAPS_DRAWPRIMITIVES2 | D3DDEVCAPS_DRAWPRIMITIVES2EX |
+                    D3DDEVCAPS_HWTRANSFORMANDLIGHT | D3DDEVCAPS_CANBLTSYSTONONLOCAL |
+                    D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_PUREDEVICE;
+    caps->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
+                     D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET;
+    caps->PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW |
+                              D3DPMISCCAPS_CULLCCW | D3DPMISCCAPS_COLORWRITEENABLE |
+                              D3DPMISCCAPS_CLIPTLVERTS | D3DPMISCCAPS_TSSARGTEMP |
+                              D3DPMISCCAPS_BLENDOP | D3DPMISCCAPS_INDEPENDENTWRITEMASKS |
+                              D3DPMISCCAPS_FOGANDSPECULARALPHA | D3DPMISCCAPS_SEPARATEALPHABLEND |
+                              D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING |
+                              D3DPMISCCAPS_FOGVERTEXCLAMPED;
+    caps->RasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_FOGVERTEX |
+                       D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_ZBUFFERLESSHSR |
+                       D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_ANISOTROPY | D3DPRASTERCAPS_WFOG |
+                       D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_COLORPERSPECTIVE | D3DPRASTERCAPS_SCISSORTEST |
+                       D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS | D3DPRASTERCAPS_DEPTHBIAS;
+    caps->ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
+                     D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS;
+    caps->SrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                         D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                         D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR |
+                         D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA |
+                         D3DPBLENDCAPS_BLENDFACTOR;
+    caps->DestBlendCaps = caps->SrcBlendCaps;
+    caps->AlphaCmpCaps = caps->ZCmpCaps;
+    caps->ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARGOURAUDRGB |
+                      D3DPSHADECAPS_ALPHAGOURAUDBLEND | D3DPSHADECAPS_FOGGOURAUD;
+    caps->TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE |
+                        D3DPTEXTURECAPS_ALPHAPALETTE | D3DPTEXTURECAPS_PROJECTED | D3DPTEXTURECAPS_CUBEMAP |
+                        D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP |
+                        D3DPTEXTURECAPS_MIPCUBEMAP | D3DPTEXTURECAPS_NONPOW2CONDITIONAL;
+    caps->TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MINFANISOTROPIC |
+                              D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR |
+                              D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC;
+    caps->CubeTextureFilterCaps = caps->TextureFilterCaps;
+    caps->VolumeTextureFilterCaps = caps->TextureFilterCaps;
+    caps->TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
+                               D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV | D3DPTADDRESSCAPS_MIRRORONCE;
+    caps->VolumeTextureAddressCaps = caps->TextureAddressCaps;
+    caps->LineCaps = D3DLINECAPS_TEXTURE | D3DLINECAPS_ZTEST | D3DLINECAPS_BLEND | D3DLINECAPS_ALPHACMP | D3DLINECAPS_FOG;
     caps->MaxTextureWidth = 8192;
     caps->MaxTextureHeight = 8192;
     caps->MaxVolumeExtent = 2048;
     caps->MaxTextureRepeat = 8192;
     caps->MaxTextureAspectRatio = 8192;
     caps->MaxAnisotropy = 16;
+    caps->MaxVertexW = 1e10f;
+    caps->GuardBandLeft = -8192.0f;
+    caps->GuardBandTop = -8192.0f;
+    caps->GuardBandRight = 8192.0f;
+    caps->GuardBandBottom = 8192.0f;
+    caps->StencilCaps = D3DSTENCILCAPS_KEEP | D3DSTENCILCAPS_ZERO | D3DSTENCILCAPS_REPLACE |
+                        D3DSTENCILCAPS_INCRSAT | D3DSTENCILCAPS_DECRSAT | D3DSTENCILCAPS_INVERT |
+                        D3DSTENCILCAPS_INCR | D3DSTENCILCAPS_DECR | D3DSTENCILCAPS_TWOSIDED;
+    caps->FVFCaps = D3DFVFCAPS_TEXCOORDCOUNTMASK | D3DFVFCAPS_DONOTSTRIPELEMENTS | D3DFVFCAPS_PSIZE;
+    caps->TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                          D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_MODULATE4X |
+                          D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_ADDSIGNED | D3DTEXOPCAPS_SUBTRACT |
+                          D3DTEXOPCAPS_BLENDDIFFUSEALPHA | D3DTEXOPCAPS_BLENDTEXTUREALPHA |
+                          D3DTEXOPCAPS_BLENDFACTORALPHA | D3DTEXOPCAPS_BLENDCURRENTALPHA |
+                          D3DTEXOPCAPS_DOTPRODUCT3 | D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
+    caps->MaxTextureBlendStages = 8;
+    caps->MaxSimultaneousTextures = 8;
+    caps->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
+                                 D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TWEENING;
     caps->MaxActiveLights = 8;
     caps->MaxUserClipPlanes = 6;
     caps->MaxVertexBlendMatrices = 4;
     caps->MaxVertexBlendMatrixIndex = 255;
+    caps->MaxPointSize = 64.0f;
     caps->MaxPrimitiveCount = 0x00FFFFFF;
     caps->MaxVertexIndex = 0x00FFFFFF;
     caps->MaxStreams = 16;
@@ -756,9 +826,23 @@ static void fill_caps( D3DCAPS9 *caps )
     caps->MaxVertexShaderConst = 256;
     caps->PixelShaderVersion = D3DPS_VERSION( 3, 0 );
     caps->PixelShader1xMaxValue = 65504.0f;
-    caps->MaxSimultaneousTextures = 8;
-    caps->MaxTextureBlendStages = 8;
+    caps->DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N |
+                      D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N |
+                      D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4;
     caps->NumSimultaneousRTs = 4;
+    caps->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                                  D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+    caps->VS20Caps.Caps = D3DVS20CAPS_PREDICATION;
+    caps->VS20Caps.DynamicFlowControlDepth = 24;
+    caps->VS20Caps.NumTemps = 32;
+    caps->VS20Caps.StaticFlowControlDepth = 4;
+    caps->PS20Caps.Caps = D3DPS20CAPS_ARBITRARYSWIZZLE | D3DPS20CAPS_GRADIENTINSTRUCTIONS |
+                          D3DPS20CAPS_PREDICATION | D3DPS20CAPS_NODEPENDENTREADLIMIT | D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT;
+    caps->PS20Caps.DynamicFlowControlDepth = 24;
+    caps->PS20Caps.NumTemps = 32;
+    caps->PS20Caps.StaticFlowControlDepth = 4;
+    caps->PS20Caps.NumInstructionSlots = 512;
+    caps->VertexTextureFilterCaps = caps->TextureFilterCaps;
     caps->MaxVShaderInstructionsExecuted = 65535;
     caps->MaxPShaderInstructionsExecuted = 65535;
     caps->MaxVertexShader30InstructionSlots = 4096;
@@ -943,10 +1027,17 @@ static HRESULT WINAPI dev_CreateRenderTarget( IDirect3DDevice9 *iface, UINT w, U
                                               D3DMULTISAMPLE_TYPE ms, DWORD q, BOOL lockable,
                                               IDirect3DSurface9 **out, HANDLE *shared )
 {
-    (void)iface; (void)ms; (void)q; (void)lockable; (void)shared;
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    struct d3d9_deko_surface *surf;
+    struct nx_deko3d_create_texture_params params = { d->device_id, w, h, 1, (uint32_t)fmt, D3DUSAGE_RENDERTARGET, 0 };
+    (void)ms; (void)q; (void)lockable; (void)shared;
     if (!out) return D3DERR_INVALIDCALL;
-    *out = (IDirect3DSurface9 *)create_surface_obj( w, h, fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT );
-    return *out ? D3D_OK : E_OUTOFMEMORY;
+    surf = create_surface_obj( w, h, fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT );
+    if (!surf) return E_OUTOFMEMORY;
+    if (deko3d_call( nx_deko3d_create_texture, &params ) == 0 && params.texture_id)
+        surf->texture_id = params.texture_id;
+    *out = (IDirect3DSurface9 *)surf;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_CreateDepthStencilSurface( IDirect3DDevice9 *iface, UINT w, UINT h, D3DFORMAT fmt,
@@ -971,8 +1062,17 @@ static HRESULT WINAPI dev_CreateOffscreenPlainSurface( IDirect3DDevice9 *iface, 
 static HRESULT WINAPI dev_SetRenderTarget( IDirect3DDevice9 *iface, DWORD idx, IDirect3DSurface9 *rt )
 {
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    struct d3d9_deko_surface *surf = (struct d3d9_deko_surface *)rt;
     if (idx >= 4) return D3DERR_INVALIDCALL;
-    d->rt[idx] = (struct d3d9_deko_surface *)rt;
+    d->rt[idx] = surf;
+    if (idx == 0)
+    {
+        struct nx_deko3d_render_target_params params;
+        params.device_id = d->device_id;
+        params.rt_index = 0;
+        params.texture_id = (surf && surf != d->backbuffer) ? surf->texture_id : 0;
+        deko3d_call( nx_deko3d_set_render_target, &params );
+    }
     return D3D_OK;
 }
 
@@ -2009,16 +2109,21 @@ static HRESULT WINAPI d3d9_GetAdapterIdentifier( IDirect3D9 *iface, UINT adapter
     return D3D_OK;
 }
 
+static const struct { UINT w; UINT h; } g_display_modes[] = {
+    { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }
+};
+
 static UINT WINAPI d3d9_GetAdapterModeCount( IDirect3D9 *iface, UINT adapter, D3DFORMAT fmt )
-{ (void)iface; (void)fmt; return adapter == 0 ? 1 : 0; }
+{ (void)iface; (void)fmt; return adapter == 0 ? (UINT)(sizeof(g_display_modes) / sizeof(g_display_modes[0])) : 0; }
 
 static HRESULT WINAPI d3d9_EnumAdapterModes( IDirect3D9 *iface, UINT adapter, D3DFORMAT fmt,
                                              UINT mode, D3DDISPLAYMODE *out )
 {
     (void)iface;
-    if (adapter != 0 || mode != 0 || !out) return D3DERR_INVALIDCALL;
-    out->Width = 1280;
-    out->Height = 720;
+    if (adapter != 0 || !out || mode >= (UINT)(sizeof(g_display_modes) / sizeof(g_display_modes[0])))
+        return D3DERR_INVALIDCALL;
+    out->Width = g_display_modes[mode].w;
+    out->Height = g_display_modes[mode].h;
     out->RefreshRate = 60;
     out->Format = fmt ? fmt : D3DFMT_X8R8G8B8;
     return D3D_OK;
@@ -2026,7 +2131,7 @@ static HRESULT WINAPI d3d9_EnumAdapterModes( IDirect3D9 *iface, UINT adapter, D3
 
 static HRESULT WINAPI d3d9_GetAdapterDisplayMode( IDirect3D9 *iface, UINT adapter, D3DDISPLAYMODE *out )
 {
-    return d3d9_EnumAdapterModes( iface, adapter, D3DFMT_X8R8G8B8, 0, out );
+    return d3d9_EnumAdapterModes( iface, adapter, D3DFMT_X8R8G8B8, 3, out );
 }
 
 static HRESULT WINAPI d3d9_CheckDeviceType( IDirect3D9 *i, UINT a, D3DDEVTYPE t, D3DFORMAT f1, D3DFORMAT f2, BOOL w )

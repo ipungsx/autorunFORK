@@ -241,6 +241,13 @@ struct nx_deko3d_blit_surface_params
     uint64_t data_ptr;
 };
 
+struct nx_deko3d_render_target_params
+{
+    uint32_t device_id;
+    uint32_t rt_index;
+    uint32_t texture_id; /* 0 = backbuffer */
+};
+
 enum nx_deko3d_funcs
 {
     nx_deko3d_query_caps,
@@ -266,6 +273,7 @@ enum nx_deko3d_funcs
     nx_deko3d_draw_indexed_primitive,
     nx_deko3d_set_vertex_decl,
     nx_deko3d_blit_surface,
+    nx_deko3d_set_render_target,
     nx_deko3d_funcs_count
 };
 
