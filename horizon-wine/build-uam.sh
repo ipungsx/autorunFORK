@@ -57,7 +57,7 @@ meson setup "$build" "$src" --cross-file "$cross" --buildtype=release -Db_static
 ninja -C "$build" -j"$(nproc)" libuam.a
 
 mkdir -p "$out"
-"$dka64/bin/aarch64-none-elf-ld" -r --whole-archive "$build/libuam.a" -o "$out/libuam_runtime.o"
+"$dka64/bin/aarch64-none-elf-ld" -r --force-group-allocation --whole-archive "$build/libuam.a" -o "$out/libuam_runtime.o"
 "$dka64/bin/aarch64-none-elf-objcopy" --keep-global-symbol=deko3d_uam_compile_glsl_to_dksh "$out/libuam_runtime.o"
 "$dka64/bin/aarch64-none-elf-nm" "$out/libuam_runtime.o" | grep -q " T deko3d_uam_compile_glsl_to_dksh"
 ls -lh "$out/libuam_runtime.o"
