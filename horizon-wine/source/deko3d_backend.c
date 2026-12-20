@@ -6,6 +6,7 @@
 
 #include "deko3d_backend.h"
 #include "deko3d_loading.h"
+#include "deko3d_shader.h"
 #include "deko3d_unixlib.h"
 #include "launcher_settings.h"
 
@@ -55,6 +56,12 @@ static uint32_t deko_tex_cursor;
 static uint32_t deko_sampler_desc_offset;
 static DkShader deko_shaders[DEKO3D_MAX_GPU_SHADERS];
 static int deko_shader_loaded[DEKO3D_MAX_GPU_SHADERS];
+static DkShader deko_ffp_vs;
+static DkShader deko_ffp_ps;
+static int deko_ffp_ready;
+static int deko_ffp_tried;
+static int deko_ffp_has_diffuse;
+static int deko_ffp_is_rhw;
 static DkImage deko_textures[DEKO3D_MAX_GPU_TEXTURES];
 static uint32_t deko_tex_w[DEKO3D_MAX_GPU_TEXTURES];
 static uint32_t deko_tex_h[DEKO3D_MAX_GPU_TEXTURES];
@@ -62,12 +69,19 @@ static uint32_t deko_tex_fmt[DEKO3D_MAX_GPU_TEXTURES];
 static int deko_tex_loaded[DEKO3D_MAX_GPU_TEXTURES];
 static uint64_t deko_loading_last_ns;
 static DkVtxBufferState deko_vbo_states[16];
+static uint64_t deko_vbo_addrs[16];
+static uint32_t deko_vbo_sizes[16];
+static uint64_t deko_ibo_addr;
+static int deko_ibo_32;
+static uint32_t deko_tex_bound[16];
 static DkVtxAttribState deko_vtx_attribs[16];
 static uint32_t deko_vtx_attrib_count;
 static int deko_has_vs;
 static int deko_has_ps;
 static int deko_has_vbo;
 static int deko_has_ibo;
+static uint32_t deko_draws_submitted;
+static uint32_t deko_draws_skipped;
 #endif
 
 static int make_directory( const char *path )
@@ -349,12 +363,10 @@ int deko3d_backend_begin_frame( void )
         DkColorWriteState color_write;
         DkDepthStencilState ds_state;
         DkVtxAttribState fallback_attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
+        uint32_t s;
 
         deko_has_vs = 0;
         deko_has_ps = 0;
-        deko_has_vbo = 0;
-        deko_has_ibo = 0;
-        memset( deko_vbo_states, 0, sizeof(deko_vbo_states) );
 
         deko_frame_slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
         dkCmdBufClear( deko_cmdbuf );
@@ -384,6 +396,34 @@ int deko3d_backend_begin_frame( void )
             dkCmdBufBindVtxAttribState( deko_cmdbuf, deko_vtx_attribs, deko_vtx_attrib_count );
         else
             dkCmdBufBindVtxAttribState( deko_cmdbuf, &fallback_attrib, 1 );
+
+        /* Re-bind persistent D3D9 VBOs, IBO, and textures for this frame's cmdbuf. */
+        deko_has_vbo = 0;
+        dkCmdBufBindVtxBufferState( deko_cmdbuf, deko_vbo_states, 16 );
+        for (s = 0; s < 16u; s++)
+        {
+            if (deko_vbo_addrs[s] && deko_vbo_sizes[s] && deko_vbo_states[s].stride)
+            {
+                dkCmdBufBindVtxBuffer( deko_cmdbuf, s, (DkGpuAddr)deko_vbo_addrs[s], deko_vbo_sizes[s] );
+                deko_has_vbo = 1;
+            }
+        }
+        if (deko_ibo_addr)
+        {
+            dkCmdBufBindIdxBuffer( deko_cmdbuf, deko_ibo_32 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16,
+                                   (DkGpuAddr)deko_ibo_addr );
+            deko_has_ibo = 1;
+        }
+        else deko_has_ibo = 0;
+        for (s = 0; s < 16u; s++)
+        {
+            uint32_t tid = deko_tex_bound[s];
+            if (tid && tid <= DEKO3D_MAX_GPU_TEXTURES && deko_tex_loaded[tid - 1u])
+            {
+                DkResHandle h = dkMakeTextureHandle( tid - 1u, 0u );
+                dkCmdBufBindTextures( deko_cmdbuf, DkStage_Fragment, s, &h, 1 );
+            }
+        }
     }
 #endif
     return backend_state.swapchain_ready;
@@ -453,11 +493,14 @@ int deko3d_backend_upload_buffer( uint32_t slot_id, const void *data, size_t siz
 void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size, uint32_t stride )
 {
 #ifdef WINE_NX_DEKO3D
-    if (deko_swapchain && deko_cmdbuf && stream < 16u && gpu_addr && size && stride)
+    if (stream >= 16u) return;
+    deko_vbo_addrs[stream] = gpu_addr;
+    deko_vbo_sizes[stream] = size;
+    deko_vbo_states[stream].stride = stride;
+    deko_vbo_states[stream].divisor = 0;
+    if (deko_swapchain && deko_cmdbuf && gpu_addr && size && stride)
     {
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
-        deko_vbo_states[stream].stride = stride;
-        deko_vbo_states[stream].divisor = 0;
         dkCmdBufBindVtxBufferState( deko_cmdbuf, deko_vbo_states, 16 );
         dkCmdBufBindVtxBuffer( deko_cmdbuf, stream, (DkGpuAddr)gpu_addr, size );
         deko_has_vbo = 1;
@@ -470,6 +513,8 @@ void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size,
 void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit )
 {
 #ifdef WINE_NX_DEKO3D
+    deko_ibo_addr = gpu_addr;
+    deko_ibo_32 = is_32bit;
     if (!gpu_addr) { deko_has_ibo = 0; return; }
     if (deko_swapchain && deko_cmdbuf)
     {
@@ -549,6 +594,8 @@ void deko3d_backend_set_vertex_attribs( const struct nx_deko3d_vtx_attrib *attri
         deko_vtx_attribs[i].isBgra = (attribs[i].d3d_type == 4u) ? 1u : 0u;
     }
     deko_vtx_attrib_count = count;
+    deko_ffp_is_rhw = (attribs[0].d3d_type == 3u) ? 1 : 0; /* FLOAT4 = XYZRHW */
+    deko_ffp_has_diffuse = (count >= 3u && attribs[1].d3d_type == 4u) ? 1 : 0;
     if (deko_swapchain && deko_cmdbuf && deko_frame_slot >= 0)
         dkCmdBufBindVtxAttribState( deko_cmdbuf, deko_vtx_attribs, deko_vtx_attrib_count );
 #else
@@ -637,6 +684,7 @@ int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t he
 void deko3d_backend_bind_texture( uint32_t stage, uint32_t slot_id )
 {
 #ifdef WINE_NX_DEKO3D
+    if (stage < 16u) deko_tex_bound[stage] = slot_id;
     if (deko_swapchain && deko_cmdbuf && stage < 16u &&
         slot_id && slot_id <= DEKO3D_MAX_GPU_TEXTURES && deko_tex_loaded[slot_id - 1u])
     {
@@ -752,6 +800,104 @@ int deko3d_backend_load_shader( uint32_t slot_id, const void *dksh_data, size_t 
     return 1;
 }
 
+#ifdef WINE_NX_DEKO3D
+static int load_dksh_file_into_shader( const char *path, DkShader *out_shader )
+{
+    FILE *f;
+    long len;
+    void *buf;
+    DkShaderMaker maker;
+    uint32_t aligned;
+
+    if (!deko_code_mem || !path || !out_shader) return 0;
+    f = fopen( path, "rb" );
+    if (!f) return 0;
+    if (fseek( f, 0, SEEK_END ) || (len = ftell( f )) < (long)DEKO3D_DKSH_MIN_SIZE ||
+        len > 1024 * 1024 || fseek( f, 0, SEEK_SET ))
+    {
+        fclose( f );
+        return 0;
+    }
+    buf = malloc( (size_t)len );
+    if (!buf || fread( buf, 1, (size_t)len, f ) != (size_t)len || !deko3d_dksh_valid( buf, (size_t)len ))
+    {
+        fclose( f );
+        free( buf );
+        return 0;
+    }
+    fclose( f );
+    aligned = align_up( (uint32_t)len, DK_SHADER_CODE_ALIGNMENT );
+    if (deko_code_cursor + aligned > DEKO3D_CODE_POOL_SIZE)
+    {
+        free( buf );
+        return 0;
+    }
+    memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_code_mem ) + deko_code_cursor, buf, (size_t)len );
+    free( buf );
+    dkShaderMakerDefaults( &maker, deko_code_mem, deko_code_cursor );
+    dkShaderInitialize( out_shader, &maker );
+    deko_code_cursor += aligned;
+    return 1;
+}
+
+static int ensure_ffp_shaders( void )
+{
+    static const char ffp_vs_glsl[] =
+        "#version 460\n"
+        "layout(location = 0) in vec4 in_pos;\n"
+        "layout(location = 1) in vec4 in_a1;\n"
+        "layout(location = 2) in vec4 in_a2;\n"
+        "layout(std140, binding = 0) uniform FfpConstants { vec4 vp_inv; };\n"
+        "layout(location = 0) out vec4 o0;\n"
+        "layout(location = 1) out vec4 o1;\n"
+        "void main() {\n"
+        "  if (vp_inv.w > 0.5) {\n"
+        "    gl_Position = vec4(in_pos.x * vp_inv.x - 1.0, 1.0 - in_pos.y * vp_inv.y, 0.0, 1.0);\n"
+        "  } else {\n"
+        "    gl_Position = vec4(in_pos.xyz, 1.0);\n"
+        "  }\n"
+        "  if (vp_inv.z > 0.5) {\n"
+        "    o0 = vec4(in_a2.xy, 0.0, 1.0);\n"
+        "    o1 = in_a1;\n"
+        "  } else {\n"
+        "    o0 = vec4(in_a1.xy, 0.0, 1.0);\n"
+        "    o1 = vec4(1.0);\n"
+        "  }\n"
+        "}\n";
+    static const char ffp_ps_glsl[] =
+        "#version 460\n"
+        "layout(location = 0) in vec4 v0;\n"
+        "layout(location = 1) in vec4 v1;\n"
+        "layout(binding = 0) uniform sampler2D s0;\n"
+        "layout(location = 0) out vec4 oC0;\n"
+        "void main() {\n"
+        "  oC0 = texture(s0, v0.xy) * v1;\n"
+        "}\n";
+    char vs_path[832], ps_path[832];
+
+    if (deko_ffp_ready) return 1;
+    if (deko_ffp_tried || !backend_state.cache_dir[0]) return 0;
+    deko_ffp_tried = 1;
+    if ((size_t)snprintf( vs_path, sizeof(vs_path), "%s/ffp_vs_v1.dksh", backend_state.cache_dir ) >= sizeof(vs_path) ||
+        (size_t)snprintf( ps_path, sizeof(ps_path), "%s/ffp_ps_v1.dksh", backend_state.cache_dir ) >= sizeof(ps_path))
+        return 0;
+    if (!load_dksh_file_into_shader( vs_path, &deko_ffp_vs ))
+    {
+        if (!deko3d_compile_glsl_to_dksh( 0, ffp_vs_glsl, vs_path ) ||
+            !load_dksh_file_into_shader( vs_path, &deko_ffp_vs ))
+            return 0;
+    }
+    if (!load_dksh_file_into_shader( ps_path, &deko_ffp_ps ))
+    {
+        if (!deko3d_compile_glsl_to_dksh( 1, ffp_ps_glsl, ps_path ) ||
+            !load_dksh_file_into_shader( ps_path, &deko_ffp_ps ))
+            return 0;
+    }
+    deko_ffp_ready = 1;
+    return 1;
+}
+#endif
+
 void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
 {
 #ifdef WINE_NX_DEKO3D
@@ -761,19 +907,45 @@ void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
     {
         DkShader const *list[2];
         uint32_t count = 0;
+        int using_ffp_vs = 0;
+
         if (vs_slot_id && vs_slot_id <= DEKO3D_MAX_GPU_SHADERS && deko_shader_loaded[vs_slot_id - 1])
         {
             list[count++] = &deko_shaders[vs_slot_id - 1];
             deko_has_vs = 1;
         }
+        else if (ensure_ffp_shaders())
+        {
+            list[count++] = &deko_ffp_vs;
+            deko_has_vs = 1;
+            using_ffp_vs = 1;
+        }
+
         if (ps_slot_id && ps_slot_id <= DEKO3D_MAX_GPU_SHADERS && deko_shader_loaded[ps_slot_id - 1])
         {
             list[count++] = &deko_shaders[ps_slot_id - 1];
             deko_has_ps = 1;
         }
+        else if (ensure_ffp_shaders())
+        {
+            list[count++] = &deko_ffp_ps;
+            deko_has_ps = 1;
+        }
+
         if (deko_has_vs && deko_has_ps)
         {
             if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+            if (using_ffp_vs && deko_ubo_mem)
+            {
+                float vp_inv[4];
+                vp_inv[0] = backend_state.swapchain_width ? (2.0f / (float)backend_state.swapchain_width) : (2.0f / 1280.0f);
+                vp_inv[1] = backend_state.swapchain_height ? (2.0f / (float)backend_state.swapchain_height) : (2.0f / 720.0f);
+                vp_inv[2] = deko_ffp_has_diffuse ? 1.0f : 0.0f;
+                vp_inv[3] = deko_ffp_is_rhw ? 1.0f : 0.0f;
+                memcpy( (unsigned char *)dkMemBlockGetCpuAddr( deko_ubo_mem ), vp_inv, sizeof(vp_inv) );
+                dkCmdBufBindUniformBuffer( deko_cmdbuf, DkStage_Vertex, 0,
+                                           dkMemBlockGetGpuAddr( deko_ubo_mem ), 256u );
+            }
             dkCmdBufBindShaders( deko_cmdbuf, DkStageFlag_GraphicsMask, list, count );
         }
     }
@@ -789,9 +961,14 @@ void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t pr
     {
         uint32_t vcount = 0;
         DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &vcount );
-        if (!vcount) return;
+        if (!vcount) { deko_draws_skipped++; return; }
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
         dkCmdBufDraw( deko_cmdbuf, prim, vcount, 1, start_vertex, 0 );
+        deko_draws_submitted++;
+    }
+    else
+    {
+        deko_draws_skipped++;
     }
 #else
     (void)prim_type; (void)start_vertex; (void)prim_count;
@@ -805,12 +982,29 @@ void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint3
     {
         uint32_t icount = 0;
         DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &icount );
-        if (!icount) return;
+        if (!icount) { deko_draws_skipped++; return; }
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
         dkCmdBufDrawIndexed( deko_cmdbuf, prim, icount, 1, start_index, base_vertex, 0 );
+        deko_draws_submitted++;
+    }
+    else
+    {
+        deko_draws_skipped++;
     }
 #else
     (void)prim_type; (void)base_vertex; (void)start_index; (void)prim_count;
+#endif
+}
+
+void deko3d_backend_debug_state( char *out, size_t out_size )
+{
+    if (!out || !out_size) return;
+#ifdef WINE_NX_DEKO3D
+    snprintf( out, out_size, "sub=%u skip=%u ffp=%d rhw=%d vbo=%d ibo=%d tex0=%u attr=%u",
+              deko_draws_submitted, deko_draws_skipped, deko_ffp_ready, deko_ffp_is_rhw,
+              deko_has_vbo, deko_has_ibo, deko_tex_bound[0], deko_vtx_attrib_count );
+#else
+    snprintf( out, out_size, "stub" );
 #endif
 }
 
@@ -829,8 +1023,6 @@ int deko3d_backend_present( void )
         deko_frame_slot = -1;
         deko_has_vs = 0;
         deko_has_ps = 0;
-        deko_has_vbo = 0;
-        deko_has_ibo = 0;
     }
 #endif
     backend_state.frames_presented++;

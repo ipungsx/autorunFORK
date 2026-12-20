@@ -244,9 +244,10 @@ static NTSTATUS nx_deko3d_present_unix( void *args )
     if (slot->frame_index <= 2 || slot->frame_index == 5 || slot->frame_index == 10 ||
         slot->frame_index == 60 || (slot->frame_index % 300u) == 0)
     {
-        char msg[192];
-        snprintf( msg, sizeof(msg), "[DEKO3D] present frame=%u draws=%u shaders=%u",
-                  slot->frame_index, slot->draw_calls, deko3d_backend_status()->gpu_shaders_loaded );
+        char dbg[128], msg[256];
+        deko3d_backend_debug_state( dbg, sizeof(dbg) );
+        snprintf( msg, sizeof(msg), "[DEKO3D] present frame=%u draws=%u shaders=%u (%s)",
+                  slot->frame_index, slot->draw_calls, deko3d_backend_status()->gpu_shaders_loaded, dbg );
         deko3d_trace( msg );
     }
     slot->draw_calls = 0;

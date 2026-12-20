@@ -112,7 +112,7 @@ static void format_reg_name( uint32_t token, int is_pixel, int is_dst, char out[
         snprintf( out, 32, "c[%u]", num & 255u );
         break;
     case D3DSPR_ADDR_TEX:
-        snprintf( out, 32, is_pixel ? "t%u" : "a0", num & 7u );
+        snprintf( out, 32, is_pixel ? "v%u" : "a0", num & 7u );
         break;
     case D3DSPR_RASTOUT:
         snprintf( out, 32, num == 0 ? "gl_Position" : "oFog" );
@@ -222,7 +222,7 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
     {
         for (i = 0; i < 8; i++) emit( &w, "layout(location = %u) in vec4 v%u;\n", i, i );
         for (i = 0; i < 8; i++) emit( &w, "layout(location = %u) out vec4 o%u;\n", i, i );
-        emit( &w, "vec4 oD0 = vec4(1.0), oD1 = vec4(0.0), oFog = vec4(0.0);\n" );
+        emit( &w, "vec4 oD0 = vec4(1.0), oD1 = vec4(0.0), oFog = vec4(0.0), a0 = vec4(0.0);\n" );
     }
     emit( &w, "void main() {\n" );
     for (i = 0; i < 32; i++)

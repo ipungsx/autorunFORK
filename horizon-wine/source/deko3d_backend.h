@@ -53,6 +53,7 @@ int deko3d_backend_present( void );
 
 struct deko3d_loading_stats;
 void deko3d_backend_show_loading( const struct deko3d_loading_stats *stats, int force );
+void deko3d_backend_debug_state( char *out, size_t out_size );
 
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size );
 int deko3d_dksh_valid( const void *data, size_t size );

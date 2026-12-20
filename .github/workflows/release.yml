@@ -7,6 +7,11 @@ on:
         description: "Release tag to upload assets to"
         required: true
         default: "v2640-desktop-1"
+      nro_only:
+        description: "Fast build: upload wine-nx-runtime.nro only (skip FEX DLLs & full zip)"
+        required: false
+        type: boolean
+        default: true
   push:
     tags:
       - "v*"
@@ -29,9 +34,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq bison flex ninja-build mingw-w64 zip
 
+      - name: Cache Switch toolchains (boot-payloads, uam, llvm-mingw)
+        uses: actions/cache@v4
+        with:
+          path: |
+            horizon-wine/toolchains/boot-payloads/bundle
+            horizon-wine/toolchains/uam
+            horizon-wine/toolchains/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64
+          key: switch-toolchains-v2-${{ hashFiles('horizon-wine/switch-dev.txt', 'horizon-wine/build-boot-bundle.sh', 'horizon-wine/build-uam.sh', 'horizon-wine/source/deko3d_uam_bridge.cpp') }}
+
       - name: Pre-fetch boot payload sources
         run: |
           set -eu
+          if [ -f horizon-wine/toolchains/boot-payloads/bundle/setup_boot_manifest.h ]; then
+            echo "Boot payloads restored from cache, skipping source fetch."
+            exit 0
+          fi
           work="$PWD/horizon-wine/toolchains/boot-payloads"
           mkdir -p "$work"
           git init "$work/libnx-20cbcfd"
@@ -44,7 +62,7 @@ jobs:
           curl -fL --retry 3 -o "$work/hoc-2.6.0.zip" \
             'https://github.com/Horizon-OC/Horizon-OC/releases/download/2.6.0-rel/dist.zip'
 
-      - name: Build boot payloads, fetch libdeko3d, and build uam runtime compiler inside switch-dev
+      - name: Build boot payloads and stage libdeko3d inside switch-dev
         run: |
           set -eu
           image="$(cat horizon-wine/switch-dev.txt)"
@@ -54,7 +72,9 @@ jobs:
             -e DEVKITPRO=/opt/devkitpro-release \
             "$image" sh -ec '
               git config --global --add safe.directory "*"
-              sh horizon-wine/build-boot-bundle.sh
+              if [ ! -f horizon-wine/toolchains/boot-payloads/bundle/setup_boot_manifest.h ]; then
+                sh horizon-wine/build-boot-bundle.sh
+              fi
               mkdir -p horizon-wine/toolchains/deko3d/lib horizon-wine/toolchains/deko3d/include
               DEKO_LIB="$(find /opt/devkitpro -name 'libdeko3d.a' | head -n 1)"
               DEKO_HDR="$(find /opt/devkitpro -name 'deko3d.h' | head -n 1)"
@@ -66,18 +86,39 @@ jobs:
       - name: Build localized uam runtime shader compiler (GLSL -> .dksh)
         run: |
           set -eu
+          if [ -f horizon-wine/toolchains/uam/libuam_runtime.a ]; then
+            echo "libuam_runtime.a restored from cache."
+            ls -lh horizon-wine/toolchains/uam/libuam_runtime.a
+            exit 0
+          fi
           image="$(cat horizon-wine/switch-dev.txt)"
           docker run --rm -v "$PWD:/work" -w /work \
             -e DEVKITPRO=/opt/devkitpro \
             "$image" sh -ec 'git config --global --add safe.directory "*"; sh horizon-wine/build-uam.sh'
           sudo chown -R "$(id -u):$(id -g)" horizon-wine/toolchains
 
-      - name: Build Autorun Switch package
+      - name: Build Autorun Switch runtime
         run: |
           set -eu
-          sh build.sh --jobs "$(nproc)"
+          sudo chown -R "$(id -u):$(id -g)" horizon-wine/toolchains
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.nro_only }}" = "true" ]; then
+            llvm="$PWD/horizon-wine/toolchains/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64"
+            if [ ! -x "$llvm/bin/aarch64-w64-mingw32-clang" ]; then
+              mkdir -p horizon-wine/toolchains
+              curl -fL --retry 3 -o "$llvm.tar.xz" \
+                "https://github.com/mstorsjo/llvm-mingw/releases/download/20260505/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64.tar.xz"
+              tar -xJf "$llvm.tar.xz" -C horizon-wine/toolchains
+              rm -f "$llvm.tar.xz"
+            fi
+            export WINE_NX_LLVM_MINGW="$llvm" WINE_NX_JOBS="$(nproc)"
+            WINE_NX_FEX=1 WINE_NX_DXVK=1 WINE_NX_VKD3D=1 sh horizon-wine/build-amd64-components.sh
+            ls -lh horizon-wine/build-switch-amd64/wine-nx-runtime.nro
+          else
+            sh build.sh --jobs "$(nproc)"
+          fi
 
-      - name: Build Windows Deko3D d3d9.dll bridge
+      - name: Build Windows Deko3D d3d9.dll bridge (full release only)
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.nro_only != 'true'
         run: |
           set -eu
           make -C horizon-wine/deko3d-d3d9
@@ -101,7 +142,11 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Autorun Fork $TAG" --generate-notes
           fi
-          gh release upload "$TAG" --clobber \
-            horizon-wine/build-autorun/autorun-*.zip \
-            horizon-wine/build-autorun/deko3d-d3d9.zip \
-            horizon-wine/tools/patch_echopatch.py
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.nro_only }}" = "true" ]; then
+            gh release upload "$TAG" --clobber horizon-wine/build-switch-amd64/wine-nx-runtime.nro
+          else
+            gh release upload "$TAG" --clobber \
+              horizon-wine/build-autorun/autorun-*.zip \
+              horizon-wine/build-autorun/deko3d-d3d9.zip \
+              horizon-wine/tools/patch_echopatch.py
+          fi
