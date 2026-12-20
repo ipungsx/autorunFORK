@@ -241,7 +241,8 @@ static NTSTATUS nx_deko3d_present_unix( void *args )
     }
     deko3d_backend_present();
     slot->frame_index++;
-    if (slot->frame_index == 1 || (slot->frame_index % 300u) == 0)
+    if (slot->frame_index <= 2 || slot->frame_index == 5 || slot->frame_index == 10 ||
+        slot->frame_index == 60 || (slot->frame_index % 300u) == 0)
     {
         char msg[192];
         snprintf( msg, sizeof(msg), "[DEKO3D] present frame=%u draws=%u shaders=%u",
@@ -620,7 +621,8 @@ static NTSTATUS nx_deko3d_set_stream_source_unix( void *args )
     if (params->buffer_id && params->buffer_id <= NX_DEKO3D_MAX_BUFFERS && buffer_slots[params->buffer_id - 1].in_use)
     {
         struct deko3d_buffer_slot *b = &buffer_slots[params->buffer_id - 1];
-        deko3d_backend_bind_vbo( params->stream, b->gpu_addr + params->offset, b->size - params->offset, params->stride );
+        if (b->gpu_addr && params->offset < b->size)
+            deko3d_backend_bind_vbo( params->stream, b->gpu_addr + params->offset, b->size - params->offset, params->stride );
     }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
@@ -643,6 +645,10 @@ static NTSTATUS nx_deko3d_set_indices_unix( void *args )
     {
         struct deko3d_buffer_slot *b = &buffer_slots[params->buffer_id - 1];
         deko3d_backend_bind_ibo( b->gpu_addr, b->format == 102 ); /* D3DFMT_INDEX32 = 102 */
+    }
+    else
+    {
+        deko3d_backend_bind_ibo( 0, 0 );
     }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;

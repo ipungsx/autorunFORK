@@ -43,6 +43,11 @@ static uint32_t deko_data_cursor;
 static DkShader deko_shaders[DEKO3D_MAX_GPU_SHADERS];
 static int deko_shader_loaded[DEKO3D_MAX_GPU_SHADERS];
 static uint64_t deko_loading_last_ns;
+static DkVtxBufferState deko_vbo_states[16];
+static int deko_has_vs;
+static int deko_has_ps;
+static int deko_has_vbo;
+static int deko_has_ibo;
 #endif
 
 static int make_directory( const char *path )
@@ -319,6 +324,17 @@ int deko3d_backend_begin_frame( void )
         DkImageView color_view, depth_view;
         DkViewport vp = { 0.0f, 0.0f, (float)backend_state.swapchain_width, (float)backend_state.swapchain_height, 0.0f, 1.0f };
         DkScissor sc = { 0, 0, backend_state.swapchain_width, backend_state.swapchain_height };
+        DkRasterizerState rast;
+        DkColorState color_state;
+        DkColorWriteState color_write;
+        DkDepthStencilState ds_state;
+        DkVtxAttribState attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
+
+        deko_has_vs = 0;
+        deko_has_ps = 0;
+        deko_has_vbo = 0;
+        deko_has_ibo = 0;
+        memset( deko_vbo_states, 0, sizeof(deko_vbo_states) );
 
         deko_frame_slot = dkQueueAcquireImage( deko_queue, deko_swapchain );
         dkCmdBufClear( deko_cmdbuf );
@@ -327,6 +343,17 @@ int deko3d_backend_begin_frame( void )
         dkCmdBufBindRenderTarget( deko_cmdbuf, &color_view, &depth_view );
         dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
         dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
+
+        dkRasterizerStateDefaults( &rast );
+        rast.cullMode = DkFace_None;
+        dkColorStateDefaults( &color_state );
+        dkColorWriteStateDefaults( &color_write );
+        dkDepthStencilStateDefaults( &ds_state );
+        dkCmdBufBindRasterizerState( deko_cmdbuf, &rast );
+        dkCmdBufBindColorState( deko_cmdbuf, &color_state );
+        dkCmdBufBindColorWriteState( deko_cmdbuf, &color_write );
+        dkCmdBufBindDepthStencilState( deko_cmdbuf, &ds_state );
+        dkCmdBufBindVtxAttribState( deko_cmdbuf, &attrib, 1 );
     }
 #endif
     return backend_state.swapchain_ready;
@@ -396,12 +423,14 @@ int deko3d_backend_upload_buffer( uint32_t slot_id, const void *data, size_t siz
 void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size, uint32_t stride )
 {
 #ifdef WINE_NX_DEKO3D
-    if (deko_swapchain && deko_cmdbuf && gpu_addr)
+    if (deko_swapchain && deko_cmdbuf && stream < 16u && gpu_addr && size && stride)
     {
-        DkVtxBufferState state = { stride, 0 };
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
-        dkCmdBufBindVtxBufferState( deko_cmdbuf, &state, 1 );
+        deko_vbo_states[stream].stride = stride;
+        deko_vbo_states[stream].divisor = 0;
+        dkCmdBufBindVtxBufferState( deko_cmdbuf, deko_vbo_states, 16 );
         dkCmdBufBindVtxBuffer( deko_cmdbuf, stream, (DkGpuAddr)gpu_addr, size );
+        deko_has_vbo = 1;
     }
 #else
     (void)stream; (void)gpu_addr; (void)size; (void)stride;
@@ -411,10 +440,12 @@ void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size,
 void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit )
 {
 #ifdef WINE_NX_DEKO3D
-    if (deko_swapchain && deko_cmdbuf && gpu_addr)
+    if (!gpu_addr) { deko_has_ibo = 0; return; }
+    if (deko_swapchain && deko_cmdbuf)
     {
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
         dkCmdBufBindIdxBuffer( deko_cmdbuf, is_32bit ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, (DkGpuAddr)gpu_addr );
+        deko_has_ibo = 1;
     }
 #else
     (void)gpu_addr; (void)is_32bit;
@@ -464,15 +495,23 @@ int deko3d_backend_load_shader( uint32_t slot_id, const void *dksh_data, size_t 
 void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
 {
 #ifdef WINE_NX_DEKO3D
+    deko_has_vs = 0;
+    deko_has_ps = 0;
     if (deko_swapchain && deko_cmdbuf)
     {
         DkShader const *list[2];
         uint32_t count = 0;
         if (vs_slot_id && vs_slot_id <= DEKO3D_MAX_GPU_SHADERS && deko_shader_loaded[vs_slot_id - 1])
+        {
             list[count++] = &deko_shaders[vs_slot_id - 1];
+            deko_has_vs = 1;
+        }
         if (ps_slot_id && ps_slot_id <= DEKO3D_MAX_GPU_SHADERS && deko_shader_loaded[ps_slot_id - 1])
+        {
             list[count++] = &deko_shaders[ps_slot_id - 1];
-        if (count)
+            deko_has_ps = 1;
+        }
+        if (deko_has_vs && deko_has_ps)
         {
             if (deko_frame_slot < 0) deko3d_backend_begin_frame();
             dkCmdBufBindShaders( deko_cmdbuf, DkStageFlag_GraphicsMask, list, count );
@@ -486,10 +525,11 @@ void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id )
 void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count )
 {
 #ifdef WINE_NX_DEKO3D
-    if (deko_swapchain && deko_cmdbuf && prim_count)
+    if (deko_swapchain && deko_cmdbuf && prim_count && deko_has_vs && deko_has_ps && deko_has_vbo)
     {
         uint32_t vcount = 0;
         DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &vcount );
+        if (!vcount) return;
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
         dkCmdBufDraw( deko_cmdbuf, prim, vcount, 1, start_vertex, 0 );
     }
@@ -501,10 +541,11 @@ void deko3d_backend_draw( uint32_t prim_type, uint32_t start_vertex, uint32_t pr
 void deko3d_backend_draw_indexed( uint32_t prim_type, int32_t base_vertex, uint32_t start_index, uint32_t prim_count )
 {
 #ifdef WINE_NX_DEKO3D
-    if (deko_swapchain && deko_cmdbuf && prim_count)
+    if (deko_swapchain && deko_cmdbuf && prim_count && deko_has_vs && deko_has_ps && deko_has_vbo && deko_has_ibo)
     {
         uint32_t icount = 0;
         DkPrimitive prim = map_d3d9_primitive( prim_type, prim_count, &icount );
+        if (!icount) return;
         if (deko_frame_slot < 0) deko3d_backend_begin_frame();
         dkCmdBufDrawIndexed( deko_cmdbuf, prim, icount, 1, start_index, base_vertex, 0 );
     }
@@ -524,7 +565,12 @@ int deko3d_backend_present( void )
         list = dkCmdBufFinishList( deko_cmdbuf );
         dkQueueSubmitCommands( deko_queue, list );
         dkQueuePresentImage( deko_queue, deko_swapchain, deko_frame_slot );
+        dkQueueWaitIdle( deko_queue );
         deko_frame_slot = -1;
+        deko_has_vs = 0;
+        deko_has_ps = 0;
+        deko_has_vbo = 0;
+        deko_has_ibo = 0;
     }
 #endif
     backend_state.frames_presented++;

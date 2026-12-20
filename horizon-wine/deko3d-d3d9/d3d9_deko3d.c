@@ -162,9 +162,77 @@ struct d3d9_deko_simple
     const void *lpVtbl;
     LONG refcount;
     struct d3d9_deko_device *device;
+    UINT width;
+    UINT height;
+    UINT depth;
+    UINT levels;
+    D3DFORMAT format;
+    unsigned char *staging;
+    size_t staging_size;
 };
 
 #include "d3d9_stubs.h"
+
+static void d3d9_format_layout( D3DFORMAT fmt, UINT w, UINT h, UINT *pitch_out, size_t *size_out )
+{
+    UINT pitch;
+    size_t size;
+
+    if (!w) w = 1;
+    if (!h) h = 1;
+    switch ((DWORD)fmt)
+    {
+    case MAKEFOURCC( 'D', 'X', 'T', '1' ):
+    case MAKEFOURCC( 'A', 'T', 'I', '1' ):
+        pitch = ((w + 3u) / 4u) * 8u;
+        size = (size_t)pitch * (size_t)((h + 3u) / 4u);
+        break;
+    case MAKEFOURCC( 'D', 'X', 'T', '2' ):
+    case MAKEFOURCC( 'D', 'X', 'T', '3' ):
+    case MAKEFOURCC( 'D', 'X', 'T', '4' ):
+    case MAKEFOURCC( 'D', 'X', 'T', '5' ):
+    case MAKEFOURCC( 'A', 'T', 'I', '2' ):
+        pitch = ((w + 3u) / 4u) * 16u;
+        size = (size_t)pitch * (size_t)((h + 3u) / 4u);
+        break;
+    case D3DFMT_A32B32G32R32F:
+        pitch = w * 16u;
+        size = (size_t)pitch * (size_t)h;
+        break;
+    case D3DFMT_A16B16G16R16:
+    case D3DFMT_Q16W16V16U16:
+    case D3DFMT_A16B16G16R16F:
+    case D3DFMT_G32R32F:
+        pitch = w * 8u;
+        size = (size_t)pitch * (size_t)h;
+        break;
+    case D3DFMT_R5G6B5:
+    case D3DFMT_X1R5G5B5:
+    case D3DFMT_A1R5G5B5:
+    case D3DFMT_A4R4G4B4:
+    case D3DFMT_A8L8:
+    case D3DFMT_D16:
+    case D3DFMT_L16:
+    case D3DFMT_R16F:
+        pitch = w * 2u;
+        size = (size_t)pitch * (size_t)h;
+        break;
+    case D3DFMT_A8:
+    case D3DFMT_L8:
+    case D3DFMT_P8:
+        pitch = w;
+        size = (size_t)pitch * (size_t)h;
+        break;
+    default:
+        pitch = w * 4u;
+        size = (size_t)pitch * (size_t)h;
+        break;
+    }
+    if (pitch < 4u) pitch = 4u;
+    if (size < 64u) size = 64u;
+    if (pitch_out) *pitch_out = pitch;
+    if (size_out) *size_out = size;
+}
 
 /* --- Surface COM object (IDirect3DSurface9) --- */
 
@@ -213,16 +281,18 @@ static HRESULT WINAPI deko_surf_LockRect( IDirect3DSurface9 *iface, D3DLOCKED_RE
                                           const RECT *rect, DWORD flags )
 {
     struct d3d9_deko_surface *s = (struct d3d9_deko_surface *)iface;
+    UINT pitch = 0;
+    size_t bytes = 0;
     (void)rect; (void)flags;
     if (!locked) return D3DERR_INVALIDCALL;
+    d3d9_format_layout( s->desc.Format, s->desc.Width, s->desc.Height, &pitch, &bytes );
     if (!s->staging)
     {
-        size_t bytes = (size_t)s->pitch * (size_t)s->desc.Height;
-        if (!bytes) bytes = 4;
         s->staging = calloc( 1, bytes );
         if (!s->staging) return E_OUTOFMEMORY;
     }
-    locked->Pitch = (INT)s->pitch;
+    s->pitch = pitch;
+    locked->Pitch = (INT)pitch;
     locked->pBits = s->staging;
     return D3D_OK;
 }
@@ -245,6 +315,7 @@ static void init_surface_vtbl( void )
 static struct d3d9_deko_surface *create_surface_obj( UINT w, UINT h, D3DFORMAT fmt, DWORD usage, D3DPOOL pool )
 {
     struct d3d9_deko_surface *s = calloc( 1, sizeof(*s) );
+    UINT pitch = 0;
     if (!s) return NULL;
     s->lpVtbl = &g_surf_vtbl;
     s->refcount = 1;
@@ -255,7 +326,8 @@ static struct d3d9_deko_surface *create_surface_obj( UINT w, UINT h, D3DFORMAT f
     s->desc.MultiSampleType = D3DMULTISAMPLE_NONE;
     s->desc.Width = w ? w : 1;
     s->desc.Height = h ? h : 1;
-    s->pitch = s->desc.Width * 4u;
+    d3d9_format_layout( s->desc.Format, s->desc.Width, s->desc.Height, &pitch, NULL );
+    s->pitch = pitch;
     return s;
 }
 
@@ -602,10 +674,24 @@ static HRESULT WINAPI deko_tex_LockRect( IDirect3DTexture9 *iface, UINT level, D
                                          const RECT *rect, DWORD flags )
 {
     struct d3d9_deko_texture *t = (struct d3d9_deko_texture *)iface;
+    UINT mw, mh, pitch = 0;
+    size_t bytes = 0;
     (void)rect; (void)flags;
     if (!locked) return D3DERR_INVALIDCALL;
+    mw = (t->width >> level) ? (t->width >> level) : 1;
+    mh = (t->height >> level) ? (t->height >> level) : 1;
+    d3d9_format_layout( (D3DFORMAT)t->format, mw, mh, &pitch, &bytes );
+    if (!t->staging || t->staging_size < bytes)
+    {
+        unsigned char *buf = calloc( 1, bytes );
+        if (!buf) return E_OUTOFMEMORY;
+        free( t->staging );
+        t->staging = buf;
+        t->staging_size = bytes;
+    }
     t->locked_level = level;
-    locked->Pitch = (INT)t->pitch;
+    t->pitch = pitch;
+    locked->Pitch = (INT)pitch;
     locked->pBits = t->staging;
     return D3D_OK;
 }
@@ -613,11 +699,14 @@ static HRESULT WINAPI deko_tex_LockRect( IDirect3DTexture9 *iface, UINT level, D
 static HRESULT WINAPI deko_tex_UnlockRect( IDirect3DTexture9 *iface, UINT level )
 {
     struct d3d9_deko_texture *t = (struct d3d9_deko_texture *)iface;
-    struct nx_deko3d_update_texture_params params = {
-        t->device_id, t->texture_id, level, t->pitch, (uint32_t)t->staging_size,
-        (uint64_t)(uintptr_t)t->staging
-    };
-    deko3d_call( nx_deko3d_update_texture, &params );
+    if (t->staging && t->staging_size)
+    {
+        struct nx_deko3d_update_texture_params params = {
+            t->device_id, t->texture_id, level, t->pitch, (uint32_t)t->staging_size,
+            (uint64_t)(uintptr_t)t->staging
+        };
+        deko3d_call( nx_deko3d_update_texture, &params );
+    }
     return D3D_OK;
 }
 
@@ -785,19 +874,15 @@ static HRESULT WINAPI dev_CreateTexture( IDirect3DDevice9 *iface, UINT w, UINT h
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
     struct nx_deko3d_create_texture_params params = { d->device_id, w, h, levels, (uint32_t)format, usage, 0 };
     struct d3d9_deko_texture *tex;
-    size_t staging_size;
+    UINT pitch = 0;
 
     (void)pool; (void)shared;
     if (!w || !h || !out) return D3DERR_INVALIDCALL;
     if (deko3d_call( nx_deko3d_create_texture, &params ) != 0 || !params.texture_id)
         return D3DERR_OUTOFVIDEOMEMORY;
-    staging_size = (size_t)w * (size_t)h * 4u;
     tex = calloc( 1, sizeof(*tex) );
-    if (!tex || !(tex->staging = calloc( 1, staging_size )))
-    {
-        free( tex );
-        return E_OUTOFMEMORY;
-    }
+    if (!tex) return E_OUTOFMEMORY;
+    d3d9_format_layout( format, w, h, &pitch, NULL );
     tex->lpVtbl = &g_tex_vtbl;
     tex->refcount = 1;
     tex->device_id = d->device_id;
@@ -806,8 +891,7 @@ static HRESULT WINAPI dev_CreateTexture( IDirect3DDevice9 *iface, UINT w, UINT h
     tex->height = h;
     tex->levels = levels ? levels : 1;
     tex->format = (uint32_t)format;
-    tex->pitch = w * 4u;
-    tex->staging_size = staging_size;
+    tex->pitch = pitch;
     *out = (IDirect3DTexture9 *)tex;
     return D3D_OK;
 }
@@ -1233,7 +1317,11 @@ static ULONG WINAPI simple_Release( void *iface )
 {
     struct d3d9_deko_simple *s = iface;
     LONG ref = InterlockedDecrement( &s->refcount );
-    if (!ref) free( s );
+    if (!ref)
+    {
+        free( s->staging );
+        free( s );
+    }
     return (ULONG)ref;
 }
 
@@ -1260,13 +1348,99 @@ static HRESULT WINAPI sc_GetPresentParameters( IDirect3DSwapChain9 *iface, D3DPR
     return D3D_OK;
 }
 
+static DWORD WINAPI simple_GetLevelCount( void *iface )
+{
+    struct d3d9_deko_simple *s = iface;
+    return s->levels ? s->levels : 1;
+}
+
+static HRESULT WINAPI cube_GetLevelDesc( IDirect3DCubeTexture9 *iface, UINT level, D3DSURFACE_DESC *desc )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    UINT edge;
+    if (!desc) return D3DERR_INVALIDCALL;
+    memset( desc, 0, sizeof(*desc) );
+    edge = (s->width >> level) ? (s->width >> level) : 1;
+    desc->Format = s->format ? s->format : D3DFMT_A8R8G8B8;
+    desc->Type = D3DRTYPE_SURFACE;
+    desc->Width = edge;
+    desc->Height = edge;
+    return D3D_OK;
+}
+
 static HRESULT WINAPI cube_GetCubeMapSurface( IDirect3DCubeTexture9 *iface, D3DCUBEMAP_FACES face,
                                               UINT level, IDirect3DSurface9 **out )
 {
-    (void)iface; (void)face; (void)level;
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    UINT edge;
+    (void)face;
     if (!out) return D3DERR_INVALIDCALL;
-    *out = (IDirect3DSurface9 *)create_surface_obj( 64, 64, D3DFMT_A8R8G8B8, 0, D3DPOOL_DEFAULT );
+    edge = (s->width >> level) ? (s->width >> level) : 1;
+    *out = (IDirect3DSurface9 *)create_surface_obj( edge, edge, s->format, 0, D3DPOOL_DEFAULT );
     return *out ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI cube_LockRect( IDirect3DCubeTexture9 *iface, D3DCUBEMAP_FACES face, UINT level,
+                                     D3DLOCKED_RECT *locked, const RECT *rect, DWORD flags )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    UINT edge, pitch = 0;
+    size_t bytes = 0;
+    (void)face; (void)rect; (void)flags;
+    if (!locked) return D3DERR_INVALIDCALL;
+    edge = (s->width >> level) ? (s->width >> level) : 1;
+    d3d9_format_layout( s->format, edge, edge, &pitch, &bytes );
+    if (!s->staging || s->staging_size < bytes)
+    {
+        unsigned char *buf = calloc( 1, bytes );
+        if (!buf) return E_OUTOFMEMORY;
+        free( s->staging );
+        s->staging = buf;
+        s->staging_size = bytes;
+    }
+    locked->Pitch = (INT)pitch;
+    locked->pBits = s->staging;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI voltex_GetLevelDesc( IDirect3DVolumeTexture9 *iface, UINT level, D3DVOLUME_DESC *desc )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    if (!desc) return D3DERR_INVALIDCALL;
+    memset( desc, 0, sizeof(*desc) );
+    desc->Format = s->format ? s->format : D3DFMT_A8R8G8B8;
+    desc->Type = D3DRTYPE_VOLUME;
+    desc->Width = (s->width >> level) ? (s->width >> level) : 1;
+    desc->Height = (s->height >> level) ? (s->height >> level) : 1;
+    desc->Depth = (s->depth >> level) ? (s->depth >> level) : 1;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI voltex_LockBox( IDirect3DVolumeTexture9 *iface, UINT level, D3DLOCKED_BOX *locked,
+                                      const D3DBOX *box, DWORD flags )
+{
+    struct d3d9_deko_simple *s = (struct d3d9_deko_simple *)iface;
+    UINT mw, mh, md, pitch = 0;
+    size_t slice = 0, total;
+    (void)box; (void)flags;
+    if (!locked) return D3DERR_INVALIDCALL;
+    mw = (s->width >> level) ? (s->width >> level) : 1;
+    mh = (s->height >> level) ? (s->height >> level) : 1;
+    md = (s->depth >> level) ? (s->depth >> level) : 1;
+    d3d9_format_layout( s->format, mw, mh, &pitch, &slice );
+    total = slice * (size_t)md;
+    if (!s->staging || s->staging_size < total)
+    {
+        unsigned char *buf = calloc( 1, total );
+        if (!buf) return E_OUTOFMEMORY;
+        free( s->staging );
+        s->staging = buf;
+        s->staging_size = total;
+    }
+    locked->RowPitch = (INT)pitch;
+    locked->SlicePitch = (INT)slice;
+    locked->pBits = s->staging;
+    return D3D_OK;
 }
 
 static IDirect3DSwapChain9Vtbl g_sc_vtbl;
@@ -1319,20 +1493,36 @@ static HRESULT WINAPI dev_Reset( IDirect3DDevice9 *iface, D3DPRESENT_PARAMETERS 
 static HRESULT WINAPI dev_CreateCubeTexture( IDirect3DDevice9 *iface, UINT edge, UINT levels, DWORD usage,
                                              D3DFORMAT fmt, D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared )
 {
-    (void)edge; (void)levels; (void)usage; (void)fmt; (void)pool; (void)shared;
+    struct d3d9_deko_simple *s;
+    (void)usage; (void)pool; (void)shared;
     if (!out) return D3DERR_INVALIDCALL;
-    *out = (IDirect3DCubeTexture9 *)create_simple_obj( &g_cube_vtbl, (struct d3d9_deko_device *)iface );
-    return *out ? D3D_OK : E_OUTOFMEMORY;
+    s = create_simple_obj( &g_cube_vtbl, (struct d3d9_deko_device *)iface );
+    if (!s) return E_OUTOFMEMORY;
+    s->width = edge ? edge : 1;
+    s->height = s->width;
+    s->depth = 1;
+    s->levels = levels ? levels : 1;
+    s->format = fmt ? fmt : D3DFMT_A8R8G8B8;
+    *out = (IDirect3DCubeTexture9 *)s;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_CreateVolumeTexture( IDirect3DDevice9 *iface, UINT w, UINT h, UINT depth, UINT levels,
                                                DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
                                                IDirect3DVolumeTexture9 **out, HANDLE *shared )
 {
-    (void)w; (void)h; (void)depth; (void)levels; (void)usage; (void)fmt; (void)pool; (void)shared;
+    struct d3d9_deko_simple *s;
+    (void)usage; (void)pool; (void)shared;
     if (!out) return D3DERR_INVALIDCALL;
-    *out = (IDirect3DVolumeTexture9 *)create_simple_obj( &g_voltex_vtbl, (struct d3d9_deko_device *)iface );
-    return *out ? D3D_OK : E_OUTOFMEMORY;
+    s = create_simple_obj( &g_voltex_vtbl, (struct d3d9_deko_device *)iface );
+    if (!s) return E_OUTOFMEMORY;
+    s->width = w ? w : 1;
+    s->height = h ? h : 1;
+    s->depth = depth ? depth : 1;
+    s->levels = levels ? levels : 1;
+    s->format = fmt ? fmt : D3DFMT_A8R8G8B8;
+    *out = (IDirect3DVolumeTexture9 *)s;
+    return D3D_OK;
 }
 
 static HRESULT WINAPI dev_CreateStateBlock( IDirect3DDevice9 *iface, D3DSTATEBLOCKTYPE type,
@@ -1476,12 +1666,18 @@ static void init_device_vtbl( void )
     g_cube_vtbl.QueryInterface = (void *)simple_QueryInterface;
     g_cube_vtbl.AddRef = (void *)simple_AddRef;
     g_cube_vtbl.Release = (void *)simple_Release;
+    g_cube_vtbl.GetLevelCount = (void *)simple_GetLevelCount;
+    g_cube_vtbl.GetLevelDesc = cube_GetLevelDesc;
     g_cube_vtbl.GetCubeMapSurface = cube_GetCubeMapSurface;
+    g_cube_vtbl.LockRect = cube_LockRect;
 
     gstub_fill_IDirect3DVolumeTexture9( &g_voltex_vtbl );
     g_voltex_vtbl.QueryInterface = (void *)simple_QueryInterface;
     g_voltex_vtbl.AddRef = (void *)simple_AddRef;
     g_voltex_vtbl.Release = (void *)simple_Release;
+    g_voltex_vtbl.GetLevelCount = (void *)simple_GetLevelCount;
+    g_voltex_vtbl.GetLevelDesc = voltex_GetLevelDesc;
+    g_voltex_vtbl.LockBox = voltex_LockBox;
 
     gstub_fill_IDirect3DDevice9( &g_device_vtbl );
     g_device_vtbl.QueryInterface = dev_QueryInterface;
