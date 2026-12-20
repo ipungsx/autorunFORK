@@ -37,6 +37,13 @@ void deko3d_backend_set_viewport( float x, float y, float w, float h, float min_
 int deko3d_backend_upload_buffer( uint32_t slot_id, const void *data, size_t size, uint64_t *gpu_addr_out );
 void deko3d_backend_bind_vbo( uint32_t stream, uint64_t gpu_addr, uint32_t size, uint32_t stride );
 void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit );
+struct nx_deko3d_vtx_attrib;
+void deko3d_backend_set_vertex_attribs( const struct nx_deko3d_vtx_attrib *attribs, uint32_t count );
+int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t height,
+                                   uint32_t d3d_format, uint32_t pitch, const void *data, size_t size );
+void deko3d_backend_bind_texture( uint32_t stage, uint32_t slot_id );
+void deko3d_backend_blit_surface( uint32_t width, uint32_t height, uint32_t d3d_format,
+                                  uint32_t pitch, const void *data, size_t size );
 void deko3d_backend_upload_constants( int is_pixel, const float *data, uint32_t vec4_count );
 int deko3d_backend_load_shader( uint32_t slot_id, const void *dksh_data, size_t dksh_size );
 void deko3d_backend_bind_shaders( uint32_t vs_slot_id, uint32_t ps_slot_id );

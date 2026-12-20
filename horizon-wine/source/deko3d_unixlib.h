@@ -211,6 +211,36 @@ struct nx_deko3d_draw_indexed_params
     uint32_t pixel_shader_id;
 };
 
+#define NX_DEKO3D_MAX_ATTRIBS 16u
+
+struct nx_deko3d_vtx_attrib
+{
+    uint16_t stream;
+    uint16_t offset;
+    uint8_t  d3d_type;
+    uint8_t  usage;
+    uint8_t  usage_index;
+    uint8_t  reserved;
+};
+
+struct nx_deko3d_vertex_decl_params
+{
+    uint32_t device_id;
+    uint32_t attrib_count;
+    struct nx_deko3d_vtx_attrib attribs[NX_DEKO3D_MAX_ATTRIBS];
+};
+
+struct nx_deko3d_blit_surface_params
+{
+    uint32_t device_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t pitch;
+    uint32_t size;
+    uint64_t data_ptr;
+};
+
 enum nx_deko3d_funcs
 {
     nx_deko3d_query_caps,
@@ -234,6 +264,8 @@ enum nx_deko3d_funcs
     nx_deko3d_set_shader_constants,
     nx_deko3d_draw_primitive,
     nx_deko3d_draw_indexed_primitive,
+    nx_deko3d_set_vertex_decl,
+    nx_deko3d_blit_surface,
     nx_deko3d_funcs_count
 };
 

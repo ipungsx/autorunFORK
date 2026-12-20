@@ -578,6 +578,8 @@ static NTSTATUS nx_deko3d_update_texture_unix( void *args )
         free( tex->level0_data );
         tex->level0_data = copy;
         tex->level0_size = params->size;
+        deko3d_backend_upload_texture( params->texture_id, tex->width, tex->height,
+                                       tex->format, params->pitch, copy, params->size );
     }
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
@@ -667,6 +669,7 @@ static NTSTATUS nx_deko3d_set_texture_unix( void *args )
         return STATUS_INVALID_HANDLE;
     }
     slot->bound_textures[params->stage] = params->texture_id;
+    deko3d_backend_bind_texture( params->stage, params->texture_id );
     pthread_mutex_unlock( &deko3d_mutex );
     return STATUS_SUCCESS;
 }
@@ -734,6 +737,39 @@ static NTSTATUS nx_deko3d_draw_indexed_primitive_unix( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS nx_deko3d_set_vertex_decl_unix( void *args )
+{
+    struct nx_deko3d_vertex_decl_params *params = args;
+
+    if (!params) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    deko3d_backend_set_vertex_attribs( params->attribs, params->attrib_count );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_deko3d_blit_surface_unix( void *args )
+{
+    struct nx_deko3d_blit_surface_params *params = args;
+
+    if (!params || !params->data_ptr || !params->size) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &deko3d_mutex );
+    if (!get_device_locked( params->device_id ))
+    {
+        pthread_mutex_unlock( &deko3d_mutex );
+        return STATUS_INVALID_HANDLE;
+    }
+    deko3d_backend_blit_surface( params->width, params->height, params->format,
+                                 params->pitch, (const void *)(uintptr_t)params->data_ptr, params->size );
+    pthread_mutex_unlock( &deko3d_mutex );
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t wine_nx_deko3d_wow64_unix_funcs[] =
 {
     nx_deko3d_query_caps_unix,
@@ -757,6 +793,8 @@ const unixlib_entry_t wine_nx_deko3d_wow64_unix_funcs[] =
     nx_deko3d_set_shader_constants_unix,
     nx_deko3d_draw_primitive_unix,
     nx_deko3d_draw_indexed_primitive_unix,
+    nx_deko3d_set_vertex_decl_unix,
+    nx_deko3d_blit_surface_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_wow64_unix_count = ARRAY_SIZE(wine_nx_deko3d_wow64_unix_funcs);
@@ -784,6 +822,8 @@ const unixlib_entry_t wine_nx_deko3d_unix_funcs[] =
     nx_deko3d_set_shader_constants_unix,
     nx_deko3d_draw_primitive_unix,
     nx_deko3d_draw_indexed_primitive_unix,
+    nx_deko3d_set_vertex_decl_unix,
+    nx_deko3d_blit_surface_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_deko3d_unix_funcs) == nx_deko3d_funcs_count );
 const unsigned int wine_nx_deko3d_unix_count = ARRAY_SIZE(wine_nx_deko3d_unix_funcs);

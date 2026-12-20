@@ -146,6 +146,10 @@ struct d3d9_deko_device
     D3DMATERIAL9 material;
     RECT scissor;
     BOOL in_state_block;
+    uint32_t up_vb_id;
+    uint32_t up_vb_size;
+    uint32_t up_ib_id;
+    uint32_t up_ib_size;
 };
 
 struct d3d9_deko_obj
@@ -1097,6 +1101,143 @@ static HRESULT WINAPI dev_DrawIndexedPrimitive( IDirect3DDevice9 *iface, D3DPRIM
     return deko3d_call( nx_deko3d_draw_indexed_primitive, &params ) == 0 ? D3D_OK : D3DERR_INVALIDCALL;
 }
 
+static UINT prim_vertex_count( D3DPRIMITIVETYPE type, UINT prim_count )
+{
+    switch (type)
+    {
+    case D3DPT_POINTLIST:     return prim_count;
+    case D3DPT_LINELIST:      return prim_count * 2u;
+    case D3DPT_LINESTRIP:     return prim_count + 1u;
+    case D3DPT_TRIANGLESTRIP: return prim_count + 2u;
+    case D3DPT_TRIANGLEFAN:   return prim_count + 2u;
+    case D3DPT_TRIANGLELIST:
+    default:                  return prim_count * 3u;
+    }
+}
+
+static uint32_t ensure_up_buffer( struct d3d9_deko_device *d, uint32_t kind, uint32_t format,
+                                  uint32_t needed, uint32_t *id_slot, uint32_t *size_slot )
+{
+    if (*id_slot && *size_slot >= needed) return *id_slot;
+    if (*id_slot)
+    {
+        struct nx_deko3d_destroy_buffer_params dp = { d->device_id, *id_slot };
+        deko3d_call( nx_deko3d_destroy_buffer, &dp );
+        *id_slot = 0;
+        *size_slot = 0;
+    }
+    {
+        uint32_t alloc = needed < 65536u ? 65536u : needed;
+        struct nx_deko3d_create_buffer_params cp = { d->device_id, kind, alloc, D3DUSAGE_DYNAMIC, format, 0 };
+        if (deko3d_call( nx_deko3d_create_buffer, &cp ) != 0 || !cp.buffer_id) return 0;
+        *id_slot = cp.buffer_id;
+        *size_slot = alloc;
+        return cp.buffer_id;
+    }
+}
+
+static HRESULT WINAPI dev_DrawPrimitiveUP( IDirect3DDevice9 *iface, D3DPRIMITIVETYPE type,
+                                           UINT prim_count, const void *verts, UINT stride )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    UINT vcount, bytes;
+    uint32_t vb_id;
+
+    if (!verts || !stride || !prim_count) return D3D_OK;
+    vcount = prim_vertex_count( type, prim_count );
+    bytes = vcount * stride;
+    vb_id = ensure_up_buffer( d, NX_DEKO3D_BUFFER_VERTEX, 0, bytes, &d->up_vb_id, &d->up_vb_size );
+    if (!vb_id) return D3DERR_OUTOFVIDEOMEMORY;
+    {
+        struct nx_deko3d_update_buffer_params up = { d->device_id, vb_id, 0, bytes, (uint64_t)(uintptr_t)verts };
+        struct nx_deko3d_bind_stream_params sp = { d->device_id, 0, vb_id, 0, stride };
+        struct nx_deko3d_draw_params dp = {
+            d->device_id, (uint32_t)type, 0, prim_count,
+            d->vs ? d->vs->shader_id : 0, d->ps ? d->ps->shader_id : 0
+        };
+        deko3d_call( nx_deko3d_update_buffer, &up );
+        deko3d_call( nx_deko3d_set_stream_source, &sp );
+        deko3d_call( nx_deko3d_draw_primitive, &dp );
+    }
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_DrawIndexedPrimitiveUP( IDirect3DDevice9 *iface, D3DPRIMITIVETYPE type,
+                                                  UINT min_idx, UINT num_verts, UINT prim_count,
+                                                  const void *indices, D3DFORMAT idx_fmt,
+                                                  const void *verts, UINT stride )
+{
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    UINT vbytes, icount, ibytes, idx_stride;
+    uint32_t vb_id, ib_id;
+
+    if (!verts || !indices || !stride || !prim_count || !num_verts) return D3D_OK;
+    idx_stride = (idx_fmt == D3DFMT_INDEX32) ? 4u : 2u;
+    icount = prim_vertex_count( type, prim_count );
+    vbytes = (min_idx + num_verts) * stride;
+    ibytes = icount * idx_stride;
+    vb_id = ensure_up_buffer( d, NX_DEKO3D_BUFFER_VERTEX, 0, vbytes, &d->up_vb_id, &d->up_vb_size );
+    ib_id = ensure_up_buffer( d, NX_DEKO3D_BUFFER_INDEX, (uint32_t)idx_fmt, ibytes, &d->up_ib_id, &d->up_ib_size );
+    if (!vb_id || !ib_id) return D3DERR_OUTOFVIDEOMEMORY;
+    {
+        struct nx_deko3d_update_buffer_params vup = { d->device_id, vb_id, 0, vbytes, (uint64_t)(uintptr_t)verts };
+        struct nx_deko3d_update_buffer_params iup = { d->device_id, ib_id, 0, ibytes, (uint64_t)(uintptr_t)indices };
+        struct nx_deko3d_bind_stream_params sp = { d->device_id, 0, vb_id, 0, stride };
+        struct nx_deko3d_bind_indices_params ip = { d->device_id, ib_id };
+        struct nx_deko3d_draw_indexed_params dp = {
+            d->device_id, (uint32_t)type, 0, min_idx, num_verts, 0, prim_count,
+            d->vs ? d->vs->shader_id : 0, d->ps ? d->ps->shader_id : 0
+        };
+        deko3d_call( nx_deko3d_update_buffer, &vup );
+        deko3d_call( nx_deko3d_update_buffer, &iup );
+        deko3d_call( nx_deko3d_set_stream_source, &sp );
+        deko3d_call( nx_deko3d_set_indices, &ip );
+        deko3d_call( nx_deko3d_draw_indexed_primitive, &dp );
+    }
+    return D3D_OK;
+}
+
+static HRESULT blit_surface_to_target( struct d3d9_deko_device *d,
+                                       struct d3d9_deko_surface *src,
+                                       struct d3d9_deko_surface *dst )
+{
+    if (!src || !dst || !src->staging) return D3D_OK;
+    if (dst == d->backbuffer)
+    {
+        UINT pitch = 0;
+        size_t bytes = 0;
+        struct nx_deko3d_blit_surface_params bp;
+        d3d9_format_layout( src->desc.Format, src->desc.Width, src->desc.Height, &pitch, &bytes );
+        bp.device_id = d->device_id;
+        bp.width = src->desc.Width;
+        bp.height = src->desc.Height;
+        bp.format = (uint32_t)src->desc.Format;
+        bp.pitch = pitch;
+        bp.size = (uint32_t)bytes;
+        bp.data_ptr = (uint64_t)(uintptr_t)src->staging;
+        deko3d_call( nx_deko3d_blit_surface, &bp );
+    }
+    return D3D_OK;
+}
+
+static HRESULT WINAPI dev_UpdateSurface( IDirect3DDevice9 *iface, IDirect3DSurface9 *src, const RECT *sr,
+                                         IDirect3DSurface9 *dst, const POINT *dp )
+{
+    (void)sr; (void)dp;
+    return blit_surface_to_target( (struct d3d9_deko_device *)iface,
+                                   (struct d3d9_deko_surface *)src,
+                                   (struct d3d9_deko_surface *)dst );
+}
+
+static HRESULT WINAPI dev_StretchRect( IDirect3DDevice9 *iface, IDirect3DSurface9 *src, const RECT *sr,
+                                       IDirect3DSurface9 *dst, const RECT *dr, D3DTEXTUREFILTERTYPE filter )
+{
+    (void)sr; (void)dr; (void)filter;
+    return blit_surface_to_target( (struct d3d9_deko_device *)iface,
+                                   (struct d3d9_deko_surface *)src,
+                                   (struct d3d9_deko_surface *)dst );
+}
+
 static HRESULT WINAPI dev_CreateVertexDeclaration( IDirect3DDevice9 *iface, const D3DVERTEXELEMENT9 *elems,
                                                    IDirect3DVertexDeclaration9 **out )
 {
@@ -1124,7 +1265,30 @@ static HRESULT WINAPI dev_CreateVertexDeclaration( IDirect3DDevice9 *iface, cons
 static HRESULT WINAPI dev_SetVertexDeclaration( IDirect3DDevice9 *iface, IDirect3DVertexDeclaration9 *decl )
 {
     struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
-    d->vdecl = (struct d3d9_deko_vdecl *)decl;
+    struct d3d9_deko_vdecl *v = (struct d3d9_deko_vdecl *)decl;
+    d->vdecl = v;
+    if (v && v->elements && v->count)
+    {
+        struct nx_deko3d_vertex_decl_params params;
+        UINT i, out_n = 0;
+        memset( &params, 0, sizeof(params) );
+        params.device_id = d->device_id;
+        for (i = 0; i < v->count && out_n < NX_DEKO3D_MAX_ATTRIBS; i++)
+        {
+            if (v->elements[i].Stream == 0xFF) break;
+            params.attribs[out_n].stream = (uint16_t)v->elements[i].Stream;
+            params.attribs[out_n].offset = (uint16_t)v->elements[i].Offset;
+            params.attribs[out_n].d3d_type = (uint8_t)v->elements[i].Type;
+            params.attribs[out_n].usage = (uint8_t)v->elements[i].Usage;
+            params.attribs[out_n].usage_index = (uint8_t)v->elements[i].UsageIndex;
+            out_n++;
+        }
+        if (out_n)
+        {
+            params.attrib_count = out_n;
+            deko3d_call( nx_deko3d_set_vertex_decl, &params );
+        }
+    }
     return D3D_OK;
 }
 
@@ -1618,7 +1782,47 @@ static HRESULT WINAPI dev_GetSamplerState( IDirect3DDevice9 *iface, DWORD sample
 
 static HRESULT WINAPI dev_SetFVF( IDirect3DDevice9 *iface, DWORD fvf )
 {
-    ((struct d3d9_deko_device *)iface)->fvf = fvf;
+    struct d3d9_deko_device *d = (struct d3d9_deko_device *)iface;
+    d->fvf = fvf;
+    if (fvf)
+    {
+        struct nx_deko3d_vertex_decl_params params;
+        uint16_t off = 0;
+        UINT n = 0, tex_count, t;
+
+        memset( &params, 0, sizeof(params) );
+        params.device_id = d->device_id;
+        if ((fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_FLOAT4; n++; off += 16;
+        }
+        else if (fvf & D3DFVF_XYZ)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_FLOAT3; n++; off += 12;
+        }
+        if ((fvf & D3DFVF_NORMAL) && n < NX_DEKO3D_MAX_ATTRIBS)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_FLOAT3; n++; off += 12;
+        }
+        if ((fvf & D3DFVF_DIFFUSE) && n < NX_DEKO3D_MAX_ATTRIBS)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_D3DCOLOR; n++; off += 4;
+        }
+        if ((fvf & D3DFVF_SPECULAR) && n < NX_DEKO3D_MAX_ATTRIBS)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_D3DCOLOR; n++; off += 4;
+        }
+        tex_count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+        for (t = 0; t < tex_count && n < NX_DEKO3D_MAX_ATTRIBS; t++)
+        {
+            params.attribs[n].offset = off; params.attribs[n].d3d_type = D3DDECLTYPE_FLOAT2; n++; off += 8;
+        }
+        if (n)
+        {
+            params.attrib_count = n;
+            deko3d_call( nx_deko3d_set_vertex_decl, &params );
+        }
+    }
     return D3D_OK;
 }
 
@@ -1701,6 +1905,8 @@ static void init_device_vtbl( void )
     g_device_vtbl.CreateIndexBuffer = dev_CreateIndexBuffer;
     g_device_vtbl.CreateRenderTarget = dev_CreateRenderTarget;
     g_device_vtbl.CreateDepthStencilSurface = dev_CreateDepthStencilSurface;
+    g_device_vtbl.UpdateSurface = dev_UpdateSurface;
+    g_device_vtbl.StretchRect = dev_StretchRect;
     g_device_vtbl.CreateOffscreenPlainSurface = dev_CreateOffscreenPlainSurface;
     g_device_vtbl.SetRenderTarget = dev_SetRenderTarget;
     g_device_vtbl.GetRenderTarget = dev_GetRenderTarget;
@@ -1730,6 +1936,8 @@ static void init_device_vtbl( void )
     g_device_vtbl.GetScissorRect = dev_GetScissorRect;
     g_device_vtbl.DrawPrimitive = dev_DrawPrimitive;
     g_device_vtbl.DrawIndexedPrimitive = dev_DrawIndexedPrimitive;
+    g_device_vtbl.DrawPrimitiveUP = dev_DrawPrimitiveUP;
+    g_device_vtbl.DrawIndexedPrimitiveUP = dev_DrawIndexedPrimitiveUP;
     g_device_vtbl.CreateVertexDeclaration = dev_CreateVertexDeclaration;
     g_device_vtbl.SetVertexDeclaration = dev_SetVertexDeclaration;
     g_device_vtbl.GetVertexDeclaration = dev_GetVertexDeclaration;

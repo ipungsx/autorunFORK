@@ -6,6 +6,7 @@
 
 #include "deko3d_backend.h"
 #include "deko3d_loading.h"
+#include "deko3d_unixlib.h"
 #include "launcher_settings.h"
 
 #ifdef WINE_NX_DEKO3D
@@ -19,31 +20,50 @@ static struct deko3d_backend_state backend_state;
 
 #ifdef WINE_NX_DEKO3D
 #define DEKO3D_FB_COUNT 2u
-#define DEKO3D_CODE_POOL_SIZE (16u * 1024u * 1024u)
-#define DEKO3D_DATA_POOL_SIZE (16u * 1024u * 1024u)
-#define DEKO3D_CMD_POOL_SIZE  (2u * 1024u * 1024u)
-#define DEKO3D_UBO_POOL_SIZE  (64u * 1024u)
-#define DEKO3D_MAX_GPU_SHADERS 2048u
+#define DEKO3D_CODE_POOL_SIZE      (16u * 1024u * 1024u)
+#define DEKO3D_DATA_POOL_SIZE      (16u * 1024u * 1024u)
+#define DEKO3D_CMD_POOL_SIZE       (2u * 1024u * 1024u)
+#define DEKO3D_UPLOAD_CMD_SIZE     (64u * 1024u)
+#define DEKO3D_UBO_POOL_SIZE       (64u * 1024u)
+#define DEKO3D_TEX_POOL_SIZE       (64u * 1024u * 1024u)
+#define DEKO3D_TEX_STAGE_SIZE      (8u * 1024u * 1024u)
+#define DEKO3D_MAX_GPU_SHADERS     2048u
+#define DEKO3D_MAX_GPU_TEXTURES    2048u
+#define DEKO3D_MAX_GPU_SAMPLERS    16u
 
 static DkDevice deko_device;
 static DkQueue deko_queue;
 static DkMemBlock deko_code_mem;
 static DkMemBlock deko_data_mem;
 static DkMemBlock deko_cmd_mem;
+static DkMemBlock deko_upload_cmd_mem;
 static DkMemBlock deko_ubo_mem;
+static DkMemBlock deko_tex_mem;
+static DkMemBlock deko_tex_stage_mem;
+static DkMemBlock deko_desc_mem;
 static DkMemBlock deko_fb_mem;
 static DkMemBlock deko_loading_mem;
 static DkCmdBuf deko_cmdbuf;
+static DkCmdBuf deko_upload_cmdbuf;
 static DkImage deko_color_imgs[DEKO3D_FB_COUNT];
 static DkImage deko_depth_img;
 static DkSwapchain deko_swapchain;
 static int deko_frame_slot = -1;
 static uint32_t deko_code_cursor;
 static uint32_t deko_data_cursor;
+static uint32_t deko_tex_cursor;
+static uint32_t deko_sampler_desc_offset;
 static DkShader deko_shaders[DEKO3D_MAX_GPU_SHADERS];
 static int deko_shader_loaded[DEKO3D_MAX_GPU_SHADERS];
+static DkImage deko_textures[DEKO3D_MAX_GPU_TEXTURES];
+static uint32_t deko_tex_w[DEKO3D_MAX_GPU_TEXTURES];
+static uint32_t deko_tex_h[DEKO3D_MAX_GPU_TEXTURES];
+static uint32_t deko_tex_fmt[DEKO3D_MAX_GPU_TEXTURES];
+static int deko_tex_loaded[DEKO3D_MAX_GPU_TEXTURES];
 static uint64_t deko_loading_last_ns;
 static DkVtxBufferState deko_vbo_states[16];
+static DkVtxAttribState deko_vtx_attribs[16];
+static uint32_t deko_vtx_attrib_count;
 static int deko_has_vs;
 static int deko_has_ps;
 static int deko_has_vbo;
@@ -328,7 +348,7 @@ int deko3d_backend_begin_frame( void )
         DkColorState color_state;
         DkColorWriteState color_write;
         DkDepthStencilState ds_state;
-        DkVtxAttribState attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
+        DkVtxAttribState fallback_attrib = { 0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0 };
 
         deko_has_vs = 0;
         deko_has_ps = 0;
@@ -344,6 +364,13 @@ int deko3d_backend_begin_frame( void )
         dkCmdBufSetViewports( deko_cmdbuf, 0, &vp, 1 );
         dkCmdBufSetScissors( deko_cmdbuf, 0, &sc, 1 );
 
+        if (deko_desc_mem)
+        {
+            DkGpuAddr base = dkMemBlockGetGpuAddr( deko_desc_mem );
+            dkCmdBufBindImageDescriptorSet( deko_cmdbuf, base, DEKO3D_MAX_GPU_TEXTURES );
+            dkCmdBufBindSamplerDescriptorSet( deko_cmdbuf, base + deko_sampler_desc_offset, DEKO3D_MAX_GPU_SAMPLERS );
+        }
+
         dkRasterizerStateDefaults( &rast );
         rast.cullMode = DkFace_None;
         dkColorStateDefaults( &color_state );
@@ -353,7 +380,10 @@ int deko3d_backend_begin_frame( void )
         dkCmdBufBindColorState( deko_cmdbuf, &color_state );
         dkCmdBufBindColorWriteState( deko_cmdbuf, &color_write );
         dkCmdBufBindDepthStencilState( deko_cmdbuf, &ds_state );
-        dkCmdBufBindVtxAttribState( deko_cmdbuf, &attrib, 1 );
+        if (deko_vtx_attrib_count)
+            dkCmdBufBindVtxAttribState( deko_cmdbuf, deko_vtx_attribs, deko_vtx_attrib_count );
+        else
+            dkCmdBufBindVtxAttribState( deko_cmdbuf, &fallback_attrib, 1 );
     }
 #endif
     return backend_state.swapchain_ready;
@@ -449,6 +479,236 @@ void deko3d_backend_bind_ibo( uint64_t gpu_addr, int is_32bit )
     }
 #else
     (void)gpu_addr; (void)is_32bit;
+#endif
+}
+
+#ifdef WINE_NX_DEKO3D
+static void map_d3d9_decl_type( uint8_t d3d_type, DkVtxAttribSize *size_out, DkVtxAttribType *type_out )
+{
+    switch (d3d_type)
+    {
+    case 0:  *size_out = DkVtxAttribSize_1x32; *type_out = DkVtxAttribType_Float; break; /* FLOAT1 */
+    case 1:  *size_out = DkVtxAttribSize_2x32; *type_out = DkVtxAttribType_Float; break; /* FLOAT2 */
+    case 2:  *size_out = DkVtxAttribSize_3x32; *type_out = DkVtxAttribType_Float; break; /* FLOAT3 */
+    case 3:  *size_out = DkVtxAttribSize_4x32; *type_out = DkVtxAttribType_Float; break; /* FLOAT4 */
+    case 4:  *size_out = DkVtxAttribSize_4x8;  *type_out = DkVtxAttribType_Unorm; break; /* D3DCOLOR */
+    case 5:  *size_out = DkVtxAttribSize_4x8;  *type_out = DkVtxAttribType_Uint;  break; /* UBYTE4 */
+    case 6:  *size_out = DkVtxAttribSize_2x16; *type_out = DkVtxAttribType_Sscaled; break; /* SHORT2 */
+    case 7:  *size_out = DkVtxAttribSize_4x16; *type_out = DkVtxAttribType_Sscaled; break; /* SHORT4 */
+    case 8:  *size_out = DkVtxAttribSize_4x8;  *type_out = DkVtxAttribType_Unorm; break; /* UBYTE4N */
+    case 9:  *size_out = DkVtxAttribSize_2x16; *type_out = DkVtxAttribType_Snorm; break; /* SHORT2N */
+    case 10: *size_out = DkVtxAttribSize_4x16; *type_out = DkVtxAttribType_Snorm; break; /* SHORT4N */
+    case 11: *size_out = DkVtxAttribSize_2x16; *type_out = DkVtxAttribType_Unorm; break; /* USHORT2N */
+    case 12: *size_out = DkVtxAttribSize_4x16; *type_out = DkVtxAttribType_Unorm; break; /* USHORT4N */
+    case 15: *size_out = DkVtxAttribSize_2x16; *type_out = DkVtxAttribType_Float; break; /* FLOAT16_2 */
+    case 16: *size_out = DkVtxAttribSize_4x16; *type_out = DkVtxAttribType_Float; break; /* FLOAT16_4 */
+    default: *size_out = DkVtxAttribSize_4x32; *type_out = DkVtxAttribType_Float; break;
+    }
+}
+
+static DkImageFormat map_d3d9_tex_format( uint32_t fmt )
+{
+    switch (fmt)
+    {
+    case 0x31545844u: return DkImageFormat_RGBA_BC1;        /* DXT1 */
+    case 0x32545844u:
+    case 0x33545844u: return DkImageFormat_RGBA_BC2;        /* DXT2/3 */
+    case 0x34545844u:
+    case 0x35545844u: return DkImageFormat_RGBA_BC3;        /* DXT4/5 */
+    case 21u:
+    case 22u:         return DkImageFormat_BGRA8_Unorm;     /* A8R8G8B8 / X8R8G8B8 */
+    case 32u:
+    case 33u:         return DkImageFormat_RGBA8_Unorm;     /* A8B8G8R8 / X8B8G8R8 */
+    case 23u:         return DkImageFormat_BGR565_Unorm;    /* R5G6B5 */
+    case 28u:
+    case 50u:         return DkImageFormat_R8_Unorm;        /* A8 / L8 */
+    case 113u:        return DkImageFormat_RGBA16_Float;    /* A16B16G16R16F */
+    case 116u:        return DkImageFormat_RGBA32_Float;    /* A32B32G32R32F */
+    default:          return DkImageFormat_BGRA8_Unorm;
+    }
+}
+#endif
+
+void deko3d_backend_set_vertex_attribs( const struct nx_deko3d_vtx_attrib *attribs, uint32_t count )
+{
+#ifdef WINE_NX_DEKO3D
+    uint32_t i;
+    if (!attribs || !count) return;
+    if (count > 16u) count = 16u;
+    memset( deko_vtx_attribs, 0, sizeof(deko_vtx_attribs) );
+    for (i = 0; i < count; i++)
+    {
+        DkVtxAttribSize sz;
+        DkVtxAttribType ty;
+        map_d3d9_decl_type( attribs[i].d3d_type, &sz, &ty );
+        deko_vtx_attribs[i].bufferId = attribs[i].stream < 16u ? attribs[i].stream : 0u;
+        deko_vtx_attribs[i].isFixed = 0;
+        deko_vtx_attribs[i].offset = attribs[i].offset;
+        deko_vtx_attribs[i].size = sz;
+        deko_vtx_attribs[i].type = ty;
+        deko_vtx_attribs[i].isBgra = (attribs[i].d3d_type == 4u) ? 1u : 0u;
+    }
+    deko_vtx_attrib_count = count;
+    if (deko_swapchain && deko_cmdbuf && deko_frame_slot >= 0)
+        dkCmdBufBindVtxAttribState( deko_cmdbuf, deko_vtx_attribs, deko_vtx_attrib_count );
+#else
+    (void)attribs; (void)count;
+#endif
+}
+
+int deko3d_backend_upload_texture( uint32_t slot_id, uint32_t width, uint32_t height,
+                                   uint32_t d3d_format, uint32_t pitch, const void *data, size_t size )
+{
+    if (!slot_id || !width || !height || !data || !size) return 0;
+
+#ifdef WINE_NX_DEKO3D
+    if (deko_device && deko_queue && deko_tex_mem && deko_tex_stage_mem &&
+        deko_desc_mem && deko_upload_cmdbuf && slot_id <= DEKO3D_MAX_GPU_TEXTURES)
+    {
+        uint32_t idx = slot_id - 1u;
+        DkImageFormat dk_fmt = map_d3d9_tex_format( d3d_format );
+        DkImageView view;
+        DkCopyBuf src_buf;
+        DkImageRect dst_rect;
+        DkCmdList list;
+
+        if (size > DEKO3D_TEX_STAGE_SIZE) return 0;
+
+        if (!deko_tex_loaded[idx] || deko_tex_w[idx] != width ||
+            deko_tex_h[idx] != height || deko_tex_fmt[idx] != d3d_format)
+        {
+            DkImageLayoutMaker lm;
+            DkImageLayout layout;
+            uint32_t img_size, img_align, offset;
+            DkImageDescriptor *img_descs;
+
+            dkImageLayoutMakerDefaults( &lm, deko_device );
+            lm.flags = DkImageFlags_Usage2DEngine;
+            lm.format = dk_fmt;
+            lm.dimensions[0] = width;
+            lm.dimensions[1] = height;
+            dkImageLayoutInitialize( &layout, &lm );
+            img_size = (uint32_t)dkImageLayoutGetSize( &layout );
+            img_align = dkImageLayoutGetAlignment( &layout );
+            if (img_align < 256u) img_align = 256u;
+            offset = align_up( deko_tex_cursor, img_align );
+            if (offset + img_size > DEKO3D_TEX_POOL_SIZE) return 0;
+
+            dkImageInitialize( &deko_textures[idx], &layout, deko_tex_mem, offset );
+            deko_tex_cursor = offset + img_size;
+            deko_tex_w[idx] = width;
+            deko_tex_h[idx] = height;
+            deko_tex_fmt[idx] = d3d_format;
+            deko_tex_loaded[idx] = 1;
+
+            dkImageViewDefaults( &view, &deko_textures[idx] );
+            img_descs = (DkImageDescriptor *)dkMemBlockGetCpuAddr( deko_desc_mem );
+            dkImageDescriptorInitialize( &img_descs[idx], &view, false, false );
+        }
+        else
+        {
+            dkImageViewDefaults( &view, &deko_textures[idx] );
+        }
+
+        memcpy( dkMemBlockGetCpuAddr( deko_tex_stage_mem ), data, size );
+        dkCmdBufClear( deko_upload_cmdbuf );
+        src_buf.addr = dkMemBlockGetGpuAddr( deko_tex_stage_mem );
+        src_buf.rowLength = pitch;
+        src_buf.imageHeight = height;
+        dst_rect.x = 0;
+        dst_rect.y = 0;
+        dst_rect.z = 0;
+        dst_rect.width = width;
+        dst_rect.height = height;
+        dst_rect.depth = 1;
+        dkCmdBufCopyBufferToImage( deko_upload_cmdbuf, &src_buf, &view, &dst_rect, 0 );
+        dkCmdBufBarrier( deko_upload_cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image );
+        list = dkCmdBufFinishList( deko_upload_cmdbuf );
+        dkQueueSubmitCommands( deko_queue, list );
+        dkQueueWaitIdle( deko_queue );
+        return 1;
+    }
+#else
+    (void)d3d_format; (void)pitch;
+#endif
+    return 1;
+}
+
+void deko3d_backend_bind_texture( uint32_t stage, uint32_t slot_id )
+{
+#ifdef WINE_NX_DEKO3D
+    if (deko_swapchain && deko_cmdbuf && stage < 16u &&
+        slot_id && slot_id <= DEKO3D_MAX_GPU_TEXTURES && deko_tex_loaded[slot_id - 1u])
+    {
+        DkResHandle handle = dkMakeTextureHandle( slot_id - 1u, 0u );
+        if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+        dkCmdBufBindTextures( deko_cmdbuf, DkStage_Fragment, stage, &handle, 1 );
+    }
+#else
+    (void)stage; (void)slot_id;
+#endif
+}
+
+void deko3d_backend_blit_surface( uint32_t width, uint32_t height, uint32_t d3d_format,
+                                  uint32_t pitch, const void *data, size_t size )
+{
+#ifdef WINE_NX_DEKO3D
+    uint32_t sw, sh, y, x;
+    uint32_t *dst;
+    const unsigned char *src = (const unsigned char *)data;
+    DkImageView dst_view;
+    DkCopyBuf src_buf;
+    DkImageRect dst_rect;
+
+    if (!deko_swapchain || !deko_cmdbuf || !data || !width || !height || !pitch || !size) return;
+    sw = backend_state.swapchain_width;
+    sh = backend_state.swapchain_height;
+    if (!sw || !sh) return;
+
+    if (!deko_loading_mem)
+    {
+        DkMemBlockMaker maker;
+        uint32_t bytes = align_up( sw * sh * 4u, DK_MEMBLOCK_ALIGNMENT );
+        dkMemBlockMakerDefaults( &maker, deko_device, bytes );
+        maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        deko_loading_mem = dkMemBlockCreate( &maker );
+        if (!deko_loading_mem) return;
+    }
+
+    dst = (uint32_t *)dkMemBlockGetCpuAddr( deko_loading_mem );
+    for (y = 0; y < sh; y++)
+    {
+        uint32_t sy = (y * height) / sh;
+        size_t row_off = (size_t)sy * (size_t)pitch;
+        if (row_off + (size_t)width * 4u > size) break;
+        const uint32_t *srow = (const uint32_t *)(src + row_off);
+        uint32_t *drow = dst + (size_t)y * sw;
+        for (x = 0; x < sw; x++)
+        {
+            uint32_t sx = (x * width) / sw;
+            uint32_t p = srow[sx];
+            if (d3d_format == 32u || d3d_format == 33u) /* ABGR/XBGR already RGBA8 */
+                drow[x] = p | 0xFF000000u;
+            else /* D3D9 A8R8G8B8 / X8R8G8B8 (BGRA in memory) -> RGBA8 */
+                drow[x] = ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) |
+                          ((p & 0x000000FFu) << 16) | 0xFF000000u;
+        }
+    }
+
+    if (deko_frame_slot < 0) deko3d_backend_begin_frame();
+    dkImageViewDefaults( &dst_view, &deko_color_imgs[deko_frame_slot] );
+    src_buf.addr = dkMemBlockGetGpuAddr( deko_loading_mem );
+    src_buf.rowLength = sw * 4u;
+    src_buf.imageHeight = sh;
+    dst_rect.x = 0;
+    dst_rect.y = 0;
+    dst_rect.z = 0;
+    dst_rect.width = sw;
+    dst_rect.height = sh;
+    dst_rect.depth = 1;
+    dkCmdBufCopyBufferToImage( deko_cmdbuf, &src_buf, &dst_view, &dst_rect, 0 );
+#else
+    (void)width; (void)height; (void)d3d_format; (void)pitch; (void)data; (void)size;
 #endif
 }
 
@@ -751,10 +1011,14 @@ int deko3d_backend_init( const char *runtime_dir )
         DkQueueMaker queue_maker;
         DkMemBlockMaker mem_maker;
         DkCmdBufMaker cmd_maker;
+        uint32_t img_desc_bytes, samp_desc_bytes, desc_total;
 
         deko_code_cursor = 0;
         deko_data_cursor = 0;
+        deko_tex_cursor = 0;
+        deko_vtx_attrib_count = 0;
         memset( deko_shader_loaded, 0, sizeof(deko_shader_loaded) );
+        memset( deko_tex_loaded, 0, sizeof(deko_tex_loaded) );
 
         dkDeviceMakerDefaults( &device_maker );
         deko_device = dkDeviceCreate( &device_maker );
@@ -776,16 +1040,59 @@ int deko3d_backend_init( const char *runtime_dir )
             mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
             deko_cmd_mem = dkMemBlockCreate( &mem_maker );
 
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, DEKO3D_UPLOAD_CMD_SIZE );
+            mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            deko_upload_cmd_mem = dkMemBlockCreate( &mem_maker );
+
             dkMemBlockMakerDefaults( &mem_maker, deko_device, DEKO3D_UBO_POOL_SIZE );
             mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
             deko_ubo_mem = dkMemBlockCreate( &mem_maker );
+
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, DEKO3D_TEX_POOL_SIZE );
+            mem_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+            deko_tex_mem = dkMemBlockCreate( &mem_maker );
+
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, DEKO3D_TEX_STAGE_SIZE );
+            mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            deko_tex_stage_mem = dkMemBlockCreate( &mem_maker );
+
+            img_desc_bytes = align_up( DEKO3D_MAX_GPU_TEXTURES * (uint32_t)sizeof(DkImageDescriptor), 256u );
+            samp_desc_bytes = DEKO3D_MAX_GPU_SAMPLERS * (uint32_t)sizeof(DkSamplerDescriptor);
+            desc_total = align_up( img_desc_bytes + samp_desc_bytes, DK_MEMBLOCK_ALIGNMENT );
+            deko_sampler_desc_offset = img_desc_bytes;
+            dkMemBlockMakerDefaults( &mem_maker, deko_device, desc_total );
+            mem_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            deko_desc_mem = dkMemBlockCreate( &mem_maker );
+            if (deko_desc_mem)
+            {
+                DkSampler samp;
+                DkSamplerDescriptor *samp_descs;
+                uint32_t s;
+                memset( dkMemBlockGetCpuAddr( deko_desc_mem ), 0, desc_total );
+                dkSamplerDefaults( &samp );
+                samp.minFilter = DkFilter_Linear;
+                samp.magFilter = DkFilter_Linear;
+                samp.wrapMode[0] = DkWrapMode_Repeat;
+                samp.wrapMode[1] = DkWrapMode_Repeat;
+                samp.wrapMode[2] = DkWrapMode_Repeat;
+                samp_descs = (DkSamplerDescriptor *)((unsigned char *)dkMemBlockGetCpuAddr( deko_desc_mem ) + deko_sampler_desc_offset);
+                for (s = 0; s < DEKO3D_MAX_GPU_SAMPLERS; s++)
+                    dkSamplerDescriptorInitialize( &samp_descs[s], &samp );
+            }
 
             dkCmdBufMakerDefaults( &cmd_maker, deko_device );
             deko_cmdbuf = dkCmdBufCreate( &cmd_maker );
             if (deko_cmdbuf && deko_cmd_mem)
                 dkCmdBufAddMemory( deko_cmdbuf, deko_cmd_mem, 0, DEKO3D_CMD_POOL_SIZE );
 
-            if (deko_queue && deko_code_mem && deko_data_mem && deko_cmd_mem && deko_ubo_mem && deko_cmdbuf)
+            dkCmdBufMakerDefaults( &cmd_maker, deko_device );
+            deko_upload_cmdbuf = dkCmdBufCreate( &cmd_maker );
+            if (deko_upload_cmdbuf && deko_upload_cmd_mem)
+                dkCmdBufAddMemory( deko_upload_cmdbuf, deko_upload_cmd_mem, 0, DEKO3D_UPLOAD_CMD_SIZE );
+
+            if (deko_queue && deko_code_mem && deko_data_mem && deko_cmd_mem &&
+                deko_ubo_mem && deko_cmdbuf && deko_upload_cmdbuf && deko_upload_cmd_mem &&
+                deko_tex_mem && deko_tex_stage_mem && deko_desc_mem)
                 backend_state.native_device_ready = 1;
             else
                 deko3d_backend_shutdown();
@@ -802,14 +1109,21 @@ void deko3d_backend_shutdown( void )
     deko3d_backend_destroy_swapchain();
 #ifdef WINE_NX_DEKO3D
     if (deko_queue) dkQueueWaitIdle( deko_queue );
+    if (deko_upload_cmdbuf) { dkCmdBufDestroy( deko_upload_cmdbuf ); deko_upload_cmdbuf = NULL; }
     if (deko_cmdbuf) { dkCmdBufDestroy( deko_cmdbuf ); deko_cmdbuf = NULL; }
+    if (deko_desc_mem) { dkMemBlockDestroy( deko_desc_mem ); deko_desc_mem = NULL; }
+    if (deko_tex_stage_mem) { dkMemBlockDestroy( deko_tex_stage_mem ); deko_tex_stage_mem = NULL; }
+    if (deko_tex_mem) { dkMemBlockDestroy( deko_tex_mem ); deko_tex_mem = NULL; }
     if (deko_ubo_mem) { dkMemBlockDestroy( deko_ubo_mem ); deko_ubo_mem = NULL; }
+    if (deko_upload_cmd_mem) { dkMemBlockDestroy( deko_upload_cmd_mem ); deko_upload_cmd_mem = NULL; }
     if (deko_cmd_mem) { dkMemBlockDestroy( deko_cmd_mem ); deko_cmd_mem = NULL; }
     if (deko_data_mem) { dkMemBlockDestroy( deko_data_mem ); deko_data_mem = NULL; }
     if (deko_code_mem) { dkMemBlockDestroy( deko_code_mem ); deko_code_mem = NULL; }
     if (deko_queue) { dkQueueDestroy( deko_queue ); deko_queue = NULL; }
     if (deko_device) { dkDeviceDestroy( deko_device ); deko_device = NULL; }
     memset( deko_shader_loaded, 0, sizeof(deko_shader_loaded) );
+    memset( deko_tex_loaded, 0, sizeof(deko_tex_loaded) );
+    deko_vtx_attrib_count = 0;
 #endif
     backend_state.native_device_ready = 0;
     backend_state.initialized = 0;
