@@ -5,24 +5,39 @@
 #include "deko3d_shader.h"
 
 /* D3D9 shader bytecode opcodes */
-#define D3DSIO_NOP   0
-#define D3DSIO_MOV   1
-#define D3DSIO_ADD   2
-#define D3DSIO_SUB   3
-#define D3DSIO_MAD   4
-#define D3DSIO_MUL   5
-#define D3DSIO_RCP   6
-#define D3DSIO_RSQ   7
-#define D3DSIO_DP3   8
-#define D3DSIO_DP4   9
-#define D3DSIO_MIN   10
-#define D3DSIO_MAX   11
-#define D3DSIO_SLT   12
-#define D3DSIO_SGE   13
-#define D3DSIO_FRC   19
-#define D3DSIO_DCL   31
-#define D3DSIO_TEX   66
-#define D3DSIO_DEF   81
+#define D3DSIO_NOP     0
+#define D3DSIO_MOV     1
+#define D3DSIO_ADD     2
+#define D3DSIO_SUB     3
+#define D3DSIO_MAD     4
+#define D3DSIO_MUL     5
+#define D3DSIO_RCP     6
+#define D3DSIO_RSQ     7
+#define D3DSIO_DP3     8
+#define D3DSIO_DP4     9
+#define D3DSIO_MIN     10
+#define D3DSIO_MAX     11
+#define D3DSIO_SLT     12
+#define D3DSIO_SGE     13
+#define D3DSIO_EXP     14
+#define D3DSIO_LOG     15
+#define D3DSIO_LRP     18
+#define D3DSIO_FRC     19
+#define D3DSIO_M4x4    20
+#define D3DSIO_M4x3    21
+#define D3DSIO_M3x4    22
+#define D3DSIO_M3x3    23
+#define D3DSIO_M3x2    24
+#define D3DSIO_DCL     31
+#define D3DSIO_POW     32
+#define D3DSIO_ABS     35
+#define D3DSIO_NRM     36
+#define D3DSIO_EXPP    46
+#define D3DSIO_LOGP    47
+#define D3DSIO_TEX     66
+#define D3DSIO_DEF     81
+#define D3DSIO_CMP     88
+#define D3DSIO_DP2ADD  89
 #define D3DSIO_COMMENT 0xFFFE
 #define D3DSIO_END     0xFFFF
 
@@ -68,6 +83,13 @@ static unsigned int reg_num( uint32_t token )
     return token & 0x7FFu;
 }
 
+static float bits_to_float( uint32_t bits )
+{
+    float f;
+    memcpy( &f, &bits, sizeof(f) );
+    return f;
+}
+
 static void format_swizzle( uint32_t token, char out[6] )
 {
     static const char ch[4] = { 'x', 'y', 'z', 'w' };
@@ -95,7 +117,8 @@ static void format_writemask( uint32_t token, char out[6], int *count )
     *count = n;
 }
 
-static void format_reg_name( uint32_t token, int is_pixel, int is_dst, char out[32] )
+static void format_reg_name( uint32_t token, int is_pixel, int is_dst,
+                             const uint32_t def_mask[8], char out[32] )
 {
     unsigned int type = reg_type( token );
     unsigned int num = reg_num( token );
@@ -109,7 +132,11 @@ static void format_reg_name( uint32_t token, int is_pixel, int is_dst, char out[
         snprintf( out, 32, "v%u", num & 15u );
         break;
     case D3DSPR_CONST:
-        snprintf( out, 32, "c[%u]", num & 255u );
+        num &= 255u;
+        if (!is_dst && def_mask && (def_mask[num >> 5] & (1u << (num & 31u))))
+            snprintf( out, 32, "dc%u", num );
+        else
+            snprintf( out, 32, "c[%u]", num );
         break;
     case D3DSPR_ADDR_TEX:
         snprintf( out, 32, is_pixel ? "v%u" : "a0", num & 7u );
@@ -135,16 +162,29 @@ static void format_reg_name( uint32_t token, int is_pixel, int is_dst, char out[
     }
 }
 
-static void format_src( uint32_t token, int is_pixel, char out[64] )
+static void format_src( uint32_t token, int is_pixel, const uint32_t def_mask[8], char out[64] )
 {
     char base[32], sw[6];
     unsigned int mod = (token >> 24) & 0xFu;
 
-    format_reg_name( token, is_pixel, 0, base );
+    format_reg_name( token, is_pixel, 0, def_mask, base );
     format_swizzle( token, sw );
     if (mod == 1) snprintf( out, 64, "(-%s%s)", base, sw );
+    else if (mod == 2) snprintf( out, 64, "(%s%s - 0.5)", base, sw );
+    else if (mod == 3) snprintf( out, 64, "(-(%s%s - 0.5))", base, sw );
+    else if (mod == 4) snprintf( out, 64, "(%s%s * 2.0 - 1.0)", base, sw );
+    else if (mod == 6) snprintf( out, 64, "(1.0 - %s%s)", base, sw );
     else if (mod == 11) snprintf( out, 64, "abs(%s%s)", base, sw );
+    else if (mod == 12) snprintf( out, 64, "(-abs(%s%s))", base, sw );
     else snprintf( out, 64, "%s%s", base, sw );
+}
+
+static void emit_assign( struct glsl_writer *w, const char *dst, const char *mask, int sat, const char *expr )
+{
+    if (sat)
+        emit( w, "  %s%s = clamp((%s)%s, 0.0, 1.0);\n", dst, mask, expr, mask );
+    else
+        emit( w, "  %s%s = (%s)%s;\n", dst, mask, expr, mask );
 }
 
 int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
@@ -153,6 +193,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
 {
     struct deko3d_shader_info info;
     struct glsl_writer w;
+    uint32_t def_mask[8];
+    float def_vals[256][4];
     size_t pos = 1;
     uint32_t header;
     unsigned int i;
@@ -160,13 +202,15 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
     if (!tokens || word_count < 2 || !glsl_out || glsl_size < 128) return 0;
     header = tokens[0];
     memset( &info, 0, sizeof(info) );
+    memset( def_mask, 0, sizeof(def_mask) );
+    memset( def_vals, 0, sizeof(def_vals) );
     if ((header >> 16) == 0xFFFFu) info.is_pixel = 1;
     else if ((header >> 16) == 0xFFFEu) info.is_pixel = 0;
     else return 0;
     info.major_version = (header >> 8) & 0xFFu;
     info.minor_version = header & 0xFFu;
 
-    /* First pass: collect referenced temporaries & samplers */
+    /* First pass: collect referenced temporaries, samplers, and DEF constants */
     while (pos < word_count)
     {
         uint32_t inst = tokens[pos++];
@@ -186,18 +230,32 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         {
             if (op == D3DSIO_DEF) len = 5;
             else if (op == D3DSIO_DCL) len = 2;
-            else if (op == D3DSIO_MOV || op == D3DSIO_RCP || op == D3DSIO_RSQ || op == D3DSIO_FRC) len = 2;
-            else if (op == D3DSIO_MAD) len = 4;
+            else if (op == D3DSIO_MOV || op == D3DSIO_RCP || op == D3DSIO_RSQ ||
+                     op == D3DSIO_FRC || op == D3DSIO_ABS || op == D3DSIO_NRM ||
+                     op == D3DSIO_EXP || op == D3DSIO_LOG || op == D3DSIO_EXPP || op == D3DSIO_LOGP) len = 2;
+            else if (op == D3DSIO_MAD || op == D3DSIO_LRP || op == D3DSIO_CMP || op == D3DSIO_DP2ADD) len = 4;
             else if (op == D3DSIO_NOP) len = 0;
             else len = 3;
         }
         if (pos + len > word_count) return 0;
-        for (i = 0; i < len; i++)
+        if (op == D3DSIO_DEF && len >= 5)
         {
-            unsigned int rt = reg_type( tokens[pos + i] );
-            unsigned int rn = reg_num( tokens[pos + i] );
-            if (rt == D3DSPR_TEMP && rn < 32) info.temp_mask |= (1u << rn);
-            if (rt == D3DSPR_SAMPLER && rn < 16) info.sampler_mask |= (1u << rn);
+            unsigned int rn = reg_num( tokens[pos] ) & 255u;
+            def_mask[rn >> 5] |= (1u << (rn & 31u));
+            def_vals[rn][0] = bits_to_float( tokens[pos + 1] );
+            def_vals[rn][1] = bits_to_float( tokens[pos + 2] );
+            def_vals[rn][2] = bits_to_float( tokens[pos + 3] );
+            def_vals[rn][3] = bits_to_float( tokens[pos + 4] );
+        }
+        else
+        {
+            for (i = 0; i < len; i++)
+            {
+                unsigned int rt = reg_type( tokens[pos + i] );
+                unsigned int rn = reg_num( tokens[pos + i] );
+                if (rt == D3DSPR_TEMP && rn < 32) info.temp_mask |= (1u << rn);
+                if (rt == D3DSPR_SAMPLER && rn < 16) info.sampler_mask |= (1u << rn);
+            }
         }
         info.instruction_count++;
         pos += len;
@@ -225,6 +283,10 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         emit( &w, "vec4 oD0 = vec4(1.0), oD1 = vec4(0.0), oFog = vec4(0.0), a0 = vec4(0.0);\n" );
     }
     emit( &w, "void main() {\n" );
+    for (i = 0; i < 256; i++)
+        if (def_mask[i >> 5] & (1u << (i & 31u)))
+            emit( &w, "  const vec4 dc%u = vec4(%.8g, %.8g, %.8g, %.8g);\n",
+                  i, def_vals[i][0], def_vals[i][1], def_vals[i][2], def_vals[i][3] );
     for (i = 0; i < 32; i++)
         if (info.temp_mask & (1u << i))
             emit( &w, "  vec4 r%u = vec4(0.0);\n", i );
@@ -238,8 +300,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         uint32_t inst = tokens[pos++];
         unsigned int op = inst & 0xFFFFu;
         unsigned int len;
-        char dst[32], mask[6], s0[64], s1[64], s2[64];
-        int mcnt = 4;
+        char dst[32], mask[6], s0[64], s1[64], s2[64], expr[512];
+        int mcnt = 4, sat = 0;
 
         if (op == D3DSIO_END) break;
         if (op == D3DSIO_COMMENT)
@@ -253,8 +315,10 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         {
             if (op == D3DSIO_DEF) len = 5;
             else if (op == D3DSIO_DCL) len = 2;
-            else if (op == D3DSIO_MOV || op == D3DSIO_RCP || op == D3DSIO_RSQ || op == D3DSIO_FRC) len = 2;
-            else if (op == D3DSIO_MAD) len = 4;
+            else if (op == D3DSIO_MOV || op == D3DSIO_RCP || op == D3DSIO_RSQ ||
+                     op == D3DSIO_FRC || op == D3DSIO_ABS || op == D3DSIO_NRM ||
+                     op == D3DSIO_EXP || op == D3DSIO_LOG || op == D3DSIO_EXPP || op == D3DSIO_LOGP) len = 2;
+            else if (op == D3DSIO_MAD || op == D3DSIO_LRP || op == D3DSIO_CMP || op == D3DSIO_DP2ADD) len = 4;
             else if (op == D3DSIO_NOP) len = 0;
             else len = 3;
         }
@@ -264,62 +328,141 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
             continue;
         }
 
-        format_reg_name( tokens[pos], info.is_pixel, 1, dst );
+        sat = ((tokens[pos] >> 20) & 1u) ? 1 : 0;
+        format_reg_name( tokens[pos], info.is_pixel, 1, def_mask, dst );
         format_writemask( tokens[pos], mask, &mcnt );
-        format_src( tokens[pos + 1], info.is_pixel, s0 );
-        if (len >= 3) format_src( tokens[pos + 2], info.is_pixel, s1 );
-        if (len >= 4) format_src( tokens[pos + 3], info.is_pixel, s2 );
+        format_src( tokens[pos + 1], info.is_pixel, def_mask, s0 );
+        if (len >= 3) format_src( tokens[pos + 2], info.is_pixel, def_mask, s1 );
+        if (len >= 4) format_src( tokens[pos + 3], info.is_pixel, def_mask, s2 );
 
         switch (op)
         {
         case D3DSIO_MOV:
-            emit( &w, "  %s%s = (%s)%s;\n", dst, mask, s0, mask );
+            emit_assign( &w, dst, mask, sat, s0 );
             break;
         case D3DSIO_ADD:
-            emit( &w, "  %s%s = (%s + %s)%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "%s + %s", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_SUB:
-            emit( &w, "  %s%s = (%s - %s)%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "%s - %s", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_MUL:
-            emit( &w, "  %s%s = (%s * %s)%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "%s * %s", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_MAD:
-            emit( &w, "  %s%s = (%s * %s + %s)%s;\n", dst, mask, s0, s1, s2, mask );
+            snprintf( expr, sizeof(expr), "%s * %s + %s", s0, s1, s2 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_LRP:
+            snprintf( expr, sizeof(expr), "mix(%s, %s, %s)", s2, s1, s0 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_DP3:
-            emit( &w, "  %s%s = vec4(dot((%s).xyz, (%s).xyz))%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "vec4(dot((%s).xyz, (%s).xyz))", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_DP4:
-            emit( &w, "  %s%s = vec4(dot(%s, %s))%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "vec4(dot(%s, %s))", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_DP2ADD:
+            snprintf( expr, sizeof(expr), "vec4(dot((%s).xy, (%s).xy) + (%s).x)", s0, s1, s2 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_RCP:
-            emit( &w, "  %s%s = (1.0 / (%s))%s;\n", dst, mask, s0, mask );
+            snprintf( expr, sizeof(expr), "1.0 / (%s)", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_RSQ:
-            emit( &w, "  %s%s = inversesqrt(abs(%s))%s;\n", dst, mask, s0, mask );
+            snprintf( expr, sizeof(expr), "inversesqrt(max(abs(%s), vec4(1e-6)))", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_EXP:
+        case D3DSIO_EXPP:
+            snprintf( expr, sizeof(expr), "vec4(exp2((%s).x))", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_LOG:
+        case D3DSIO_LOGP:
+            snprintf( expr, sizeof(expr), "vec4(log2(max(abs((%s).x), 1e-6)))", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_POW:
+            snprintf( expr, sizeof(expr), "vec4(pow(max(abs((%s).x), 1e-6), (%s).x))", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_ABS:
+            snprintf( expr, sizeof(expr), "abs(%s)", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_NRM:
+            snprintf( expr, sizeof(expr), "vec4(normalize((%s).xyz), 0.0)", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_MIN:
-            emit( &w, "  %s%s = min(%s, %s)%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "min(%s, %s)", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_MAX:
-            emit( &w, "  %s%s = max(%s, %s)%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "max(%s, %s)", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_FRC:
-            emit( &w, "  %s%s = fract(%s)%s;\n", dst, mask, s0, mask );
+            snprintf( expr, sizeof(expr), "fract(%s)", s0 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_SLT:
-            emit( &w, "  %s%s = vec4(lessThan(%s, %s))%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "vec4(lessThan(%s, %s))", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
             break;
         case D3DSIO_SGE:
-            emit( &w, "  %s%s = vec4(greaterThanEqual(%s, %s))%s;\n", dst, mask, s0, s1, mask );
+            snprintf( expr, sizeof(expr), "vec4(greaterThanEqual(%s, %s))", s0, s1 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_CMP:
+            snprintf( expr, sizeof(expr), "mix(%s, %s, vec4(greaterThanEqual(%s, vec4(0.0))))", s2, s1, s0 );
+            emit_assign( &w, dst, mask, sat, expr );
+            break;
+        case D3DSIO_M4x4:
+            if (len >= 3)
+            {
+                unsigned int c0 = reg_num( tokens[pos + 2] ) & 252u;
+                snprintf( expr, sizeof(expr),
+                          "vec4(dot(%s, c[%u]), dot(%s, c[%u]), dot(%s, c[%u]), dot(%s, c[%u]))",
+                          s0, c0, s0, c0 + 1u, s0, c0 + 2u, s0, c0 + 3u );
+                emit_assign( &w, dst, mask, sat, expr );
+            }
+            break;
+        case D3DSIO_M4x3:
+            if (len >= 3)
+            {
+                unsigned int c0 = reg_num( tokens[pos + 2] ) & 252u;
+                snprintf( expr, sizeof(expr),
+                          "vec4(dot(%s, c[%u]), dot(%s, c[%u]), dot(%s, c[%u]), 1.0)",
+                          s0, c0, s0, c0 + 1u, s0, c0 + 2u );
+                emit_assign( &w, dst, mask, sat, expr );
+            }
+            break;
+        case D3DSIO_M3x3:
+            if (len >= 3)
+            {
+                unsigned int c0 = reg_num( tokens[pos + 2] ) & 252u;
+                snprintf( expr, sizeof(expr),
+                          "vec4(dot((%s).xyz, c[%u].xyz), dot((%s).xyz, c[%u].xyz), dot((%s).xyz, c[%u].xyz), 1.0)",
+                          s0, c0, s0, c0 + 1u, s0, c0 + 2u );
+                emit_assign( &w, dst, mask, sat, expr );
+            }
             break;
         case D3DSIO_TEX:
             if (len >= 3)
             {
                 char samp[32];
-                format_reg_name( tokens[pos + 2], info.is_pixel, 0, samp );
-                emit( &w, "  %s%s = texture(%s, (%s).xy)%s;\n", dst, mask, samp, s0, mask );
+                format_reg_name( tokens[pos + 2], info.is_pixel, 0, def_mask, samp );
+                snprintf( expr, sizeof(expr), "texture(%s, (%s).xy)", samp, s0 );
+                emit_assign( &w, dst, mask, sat, expr );
             }
             break;
         default:

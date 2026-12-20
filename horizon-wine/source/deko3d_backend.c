@@ -120,7 +120,7 @@ int deko3d_backend_available( void )
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size )
 {
     const unsigned char *bytes = (const unsigned char *)bytecode;
-    uint64_t hash = 14695981039346656037ULL;
+    uint64_t hash = 14695981039346656037ULL ^ 0x0200000000000000ULL;
     size_t i;
 
     if (!bytes || !size) return 0;
@@ -897,9 +897,13 @@ static int ensure_ffp_shaders( void )
         "layout(location = 0) in vec4 in_pos;\n"
         "layout(location = 1) in vec4 in_a1;\n"
         "layout(location = 2) in vec4 in_a2;\n"
+        "layout(location = 3) in vec4 in_a3;\n"
+        "layout(location = 4) in vec4 in_a4;\n"
         "layout(std140, binding = 0) uniform FfpConstants { vec4 vp_inv; };\n"
         "layout(location = 0) out vec4 o0;\n"
         "layout(location = 1) out vec4 o1;\n"
+        "layout(location = 2) out vec4 o2;\n"
+        "layout(location = 3) out vec4 o3;\n"
         "void main() {\n"
         "  if (vp_inv.w > 0.5) {\n"
         "    gl_Position = vec4(in_pos.x * vp_inv.x - 1.0, 1.0 - in_pos.y * vp_inv.y, 0.0, 1.0);\n"
@@ -907,29 +911,32 @@ static int ensure_ffp_shaders( void )
         "    gl_Position = vec4(in_pos.xyz, 1.0);\n"
         "  }\n"
         "  if (vp_inv.z > 0.5) {\n"
-        "    o0 = vec4(in_a2.xy, 0.0, 1.0);\n"
+        "    o0 = in_a2;\n"
         "    o1 = in_a1;\n"
+        "    o2 = in_a3;\n"
+        "    o3 = in_a4;\n"
         "  } else {\n"
-        "    o0 = vec4(in_a1.xy, 0.0, 1.0);\n"
-        "    o1 = vec4(1.0);\n"
+        "    o0 = in_a1;\n"
+        "    o1 = in_a2;\n"
+        "    o2 = in_a3;\n"
+        "    o3 = in_a4;\n"
         "  }\n"
         "}\n";
     static const char ffp_ps_glsl[] =
         "#version 460\n"
         "layout(location = 0) in vec4 v0;\n"
-        "layout(location = 1) in vec4 v1;\n"
         "layout(binding = 0) uniform sampler2D s0;\n"
         "layout(location = 0) out vec4 oC0;\n"
         "void main() {\n"
-        "  oC0 = texture(s0, v0.xy) * v1;\n"
+        "  oC0 = texture(s0, v0.xy);\n"
         "}\n";
     char vs_path[832], ps_path[832];
 
     if (deko_ffp_ready) return 1;
     if (deko_ffp_tried || !backend_state.cache_dir[0]) return 0;
     deko_ffp_tried = 1;
-    if ((size_t)snprintf( vs_path, sizeof(vs_path), "%s/ffp_vs_v1.dksh", backend_state.cache_dir ) >= sizeof(vs_path) ||
-        (size_t)snprintf( ps_path, sizeof(ps_path), "%s/ffp_ps_v1.dksh", backend_state.cache_dir ) >= sizeof(ps_path))
+    if ((size_t)snprintf( vs_path, sizeof(vs_path), "%s/ffp_vs_v2.dksh", backend_state.cache_dir ) >= sizeof(vs_path) ||
+        (size_t)snprintf( ps_path, sizeof(ps_path), "%s/ffp_ps_v2.dksh", backend_state.cache_dir ) >= sizeof(ps_path))
         return 0;
     if (!load_dksh_file_into_shader( vs_path, &deko_ffp_vs ))
     {

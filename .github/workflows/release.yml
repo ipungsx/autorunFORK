@@ -12,6 +12,11 @@ on:
         required: false
         type: boolean
         default: true
+      include_d3d9:
+        description: "Include deko3d-d3d9.zip in nro_only release (enable only when d3d9.dll changed)"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -118,6 +123,7 @@ jobs:
           fi
 
       - name: Build Windows Deko3D d3d9.dll bridge
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.nro_only != 'true' || github.event.inputs.include_d3d9 == 'true'
         run: |
           set -eu
           make -C horizon-wine/deko3d-d3d9
@@ -141,9 +147,14 @@ jobs:
             gh release create "$TAG" --title "Autorun Fork $TAG" --generate-notes
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.nro_only }}" = "true" ]; then
-            gh release upload "$TAG" --clobber \
-              horizon-wine/build-switch-amd64/wine-nx-runtime.nro \
-              horizon-wine/build-autorun/deko3d-d3d9.zip
+            if [ "${{ github.event.inputs.include_d3d9 }}" = "true" ]; then
+              gh release upload "$TAG" --clobber \
+                horizon-wine/build-switch-amd64/wine-nx-runtime.nro \
+                horizon-wine/build-autorun/deko3d-d3d9.zip
+            else
+              gh release upload "$TAG" --clobber \
+                horizon-wine/build-switch-amd64/wine-nx-runtime.nro
+            fi
           else
             gh release upload "$TAG" --clobber \
               horizon-wine/build-autorun/autorun-*.zip \
