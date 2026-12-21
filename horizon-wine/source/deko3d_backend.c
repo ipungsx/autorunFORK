@@ -21,15 +21,15 @@ static struct deko3d_backend_state backend_state;
 
 #ifdef WINE_NX_DEKO3D
 #define DEKO3D_FB_COUNT 2u
-#define DEKO3D_CODE_POOL_SIZE      (16u * 1024u * 1024u)
+#define DEKO3D_CODE_POOL_SIZE      (32u * 1024u * 1024u)
 #define DEKO3D_DATA_POOL_SIZE      (16u * 1024u * 1024u)
 #define DEKO3D_CMD_POOL_SIZE       (2u * 1024u * 1024u)
 #define DEKO3D_UPLOAD_CMD_SIZE     (64u * 1024u)
 #define DEKO3D_UBO_POOL_SIZE       (64u * 1024u)
 #define DEKO3D_TEX_POOL_SIZE       (128u * 1024u * 1024u)
 #define DEKO3D_TEX_STAGE_SIZE      (8u * 1024u * 1024u)
-#define DEKO3D_MAX_GPU_SHADERS     2048u
-#define DEKO3D_MAX_GPU_TEXTURES    2048u
+#define DEKO3D_MAX_GPU_SHADERS     8192u
+#define DEKO3D_MAX_GPU_TEXTURES    4096u
 #define DEKO3D_MAX_GPU_SAMPLERS    16u
 
 static DkDevice deko_device;
@@ -300,7 +300,10 @@ int deko3d_backend_available( void )
 uint64_t deko3d_shader_hash( const void *bytecode, size_t size )
 {
     const unsigned char *bytes = (const unsigned char *)bytecode;
-    uint64_t hash = 14695981039346656037ULL ^ 0x0400000000000000ULL;
+    uint64_t salt = (size >= 4 && bytes[2] == 0xFFu && bytes[3] == 0xFFu && bytes[1] < 2u)
+                        ? 0x0500000000000000ULL
+                        : 0x0400000000000000ULL;
+    uint64_t hash = 14695981039346656037ULL ^ salt;
     size_t i;
 
     if (!bytes || !size) return 0;

@@ -75,6 +75,34 @@ int main( void )
         assert( strstr( glsl, "gl_Position = o0;" ) );
     }
 
-    puts( "deko3d_shader: D3D9 SM 2.0/3.0 vertex & pixel bytecode to GLSL 460 tests passed" );
+    /* ps_1_1 pixel shader: tex t0 ; mul r0, t0, v0 ; end */
+    {
+        const uint32_t ps11[] = {
+            0xFFFF0101u,
+            66u, dst_tok( 3, 0, 0xF ),
+            5u,  dst_tok( 0, 0, 0xF ), src_tok( 3, 0, 0xE4 ), src_tok( 1, 0, 0xE4 ),
+            0x0000FFFFu
+        };
+        assert( deko3d_translate_d3d9_to_glsl( ps11, sizeof(ps11) / 4, glsl, sizeof(glsl), &info ) );
+        assert( info.is_pixel && info.major_version == 1 && (info.sampler_mask & 1u) );
+        assert( strstr( glsl, "vec4 t0 = in_t0;" ) );
+        assert( strstr( glsl, "t0 = texture(s0, t0.xy);" ) );
+        assert( strstr( glsl, "oC0 = r0;" ) );
+    }
+
+    /* ps_1_4 pixel shader: texld r0, t0 ; end */
+    {
+        const uint32_t ps14[] = {
+            0xFFFF0104u,
+            66u, dst_tok( 0, 0, 0xF ), src_tok( 3, 0, 0xE4 ),
+            0x0000FFFFu
+        };
+        assert( deko3d_translate_d3d9_to_glsl( ps14, sizeof(ps14) / 4, glsl, sizeof(glsl), &info ) );
+        assert( info.is_pixel && info.major_version == 1 && (info.sampler_mask & 1u) );
+        assert( strstr( glsl, "texture(s0, (t0.xyzw).xy)" ) );
+        assert( strstr( glsl, "oC0 = r0;" ) );
+    }
+
+    puts( "deko3d_shader: D3D9 SM 1.x/2.0/3.0 vertex & pixel bytecode to GLSL 460 tests passed" );
     return 0;
 }

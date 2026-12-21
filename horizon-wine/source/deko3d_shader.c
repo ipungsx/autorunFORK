@@ -197,7 +197,12 @@ static void format_reg_name( uint32_t token, int has_rel, uint32_t rel_tok,
         break;
     case D3DSPR_ADDR_TEX:
         if (is_pixel)
-            snprintf( out, 64, is_dst ? "_discard" : (major_ver < 3u ? "t%u" : "v%u"), num & 7u );
+        {
+            if (major_ver < 2u)
+                snprintf( out, 64, "t%u", num & 7u );
+            else
+                snprintf( out, 64, is_dst ? "_discard" : (major_ver < 3u ? "t%u" : "v%u"), num & 7u );
+        }
         else
             snprintf( out, 64, "a0" );
         break;
@@ -270,13 +275,22 @@ static void emit_assign( struct glsl_writer *w, const char *dst, const char *mas
         emit( w, "  %s%s = (%s)%s;\n", dst, mask, expr, mask );
 }
 
-static unsigned int sm1_inst_len( unsigned int op )
+static unsigned int sm1_inst_len( unsigned int op, int is_pixel, unsigned int minor_ver )
 {
     if (op == D3DSIO_DEF || op == D3DSIO_DEFI) return 5;
     if (op == D3DSIO_DEFB || op == D3DSIO_DCL) return 2;
     if (op == D3DSIO_NOP || op == D3DSIO_PHASE || op == D3DSIO_ELSE ||
         op == D3DSIO_ENDIF || op == D3DSIO_ENDREP || op == D3DSIO_ENDLOOP ||
         op == D3DSIO_BREAK) return 0;
+    if (is_pixel)
+    {
+        if (op == D3DSIO_TEX) return minor_ver >= 4u ? 2u : 1u;
+        if (op == D3DSIO_TEXCOORD) return minor_ver >= 4u ? 2u : 1u;
+        if (op == D3DSIO_TEXKILL || op == 87u /* TEXDEPTH */) return 1;
+        if ((op >= 67u && op <= 75u) || op == 77u || op == 82u || op == 83u ||
+            op == 84u || op == 85u || op == 86u) return 2; /* TEXBEM/TEXREG2AR/TEXM3x3*/
+        if (op == 76u /* TEXM3x3SPEC */) return 3;
+    }
     if (op == D3DSIO_TEXKILL || op == D3DSIO_TEXCOORD || op == D3DSIO_IF || op == D3DSIO_REP) return 1;
     if (op == D3DSIO_MOV || op == D3DSIO_RCP || op == D3DSIO_RSQ || op == D3DSIO_FRC ||
         op == D3DSIO_ABS || op == D3DSIO_NRM || op == D3DSIO_EXP || op == D3DSIO_LOG ||
@@ -347,6 +361,7 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
     else return 0;
     info.major_version = (header >> 8) & 0xFFu;
     info.minor_version = header & 0xFFu;
+    if (info.is_pixel && info.major_version < 2u) info.temp_mask |= 1u; /* ps_1_x outputs r0 */
 
     /* First pass: collect referenced temporaries, samplers, DEF constants, and SM 3.0 position out */
     while (pos < word_count)
@@ -363,7 +378,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
             pos += len;
             continue;
         }
-        len = (info.major_version >= 2u) ? ((inst >> 24) & 0xFu) : sm1_inst_len( op );
+        len = (info.major_version >= 2u) ? ((inst >> 24) & 0xFu)
+                                         : sm1_inst_len( op, info.is_pixel, info.minor_version );
         if (pos + len > word_count) return 0;
         if (op == D3DSIO_DEF && len >= 5)
         {
@@ -395,6 +411,11 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
             int op_has_rel[6];
             unsigned int nops = unpack_operands( tokens + pos, len, info.major_version,
                                                  op_tok, op_has_rel, op_rel );
+            if (info.is_pixel && info.major_version < 2u && op == D3DSIO_TEX && nops >= 1)
+            {
+                unsigned int sidx = reg_num( op_tok[0] ) & 7u;
+                info.sampler_mask |= (1u << sidx);
+            }
             for (i = 0; i < nops; i++)
             {
                 unsigned int rt = reg_type( op_tok[i] );
@@ -416,7 +437,13 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
     emit( &w, "layout(std140, binding = 0) uniform Constants { vec4 c[256]; };\n" );
     if (info.is_pixel)
     {
-        if (info.major_version < 3u)
+        if (info.major_version < 2u)
+        {
+            for (i = 0; i < 8; i++) emit( &w, "layout(location = %u) in vec4 in_t%u;\n", i, i );
+            emit( &w, "layout(location = 8) in vec4 v0;\n" );
+            emit( &w, "layout(location = 9) in vec4 v1;\n" );
+        }
+        else if (info.major_version < 3u)
         {
             for (i = 0; i < 8; i++) emit( &w, "layout(location = %u) in vec4 t%u;\n", i, i );
             emit( &w, "layout(location = 8) in vec4 v0;\n" );
@@ -441,6 +468,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
             emit( &w, "layout(binding = %u) uniform sampler2D s%u;\n", i, i );
     emit( &w, "void main() {\n" );
     emit( &w, "  vec4 _discard = vec4(0.0), aL = vec4(0.0);\n" );
+    if (info.is_pixel && info.major_version < 2u)
+        for (i = 0; i < 8; i++) emit( &w, "  vec4 t%u = in_t%u;\n", i, i );
     for (i = 0; i < 256; i++)
         if (def_mask[i >> 5] & (1u << (i & 31u)))
             emit( &w, "  const vec4 dc%u = vec4(%.8g, %.8g, %.8g, %.8g);\n",
@@ -479,7 +508,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
             pos += len;
             continue;
         }
-        len = (info.major_version >= 2u) ? ((inst >> 24) & 0xFu) : sm1_inst_len( op );
+        len = (info.major_version >= 2u) ? ((inst >> 24) & 0xFu)
+                                         : sm1_inst_len( op, info.is_pixel, info.minor_version );
         if (op == D3DSIO_NOP || op == D3DSIO_DCL || op == D3DSIO_DEF ||
             op == D3DSIO_DEFI || op == D3DSIO_DEFB || op == D3DSIO_PHASE)
         {
@@ -523,6 +553,13 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         {
             format_src( op_tok[0], op_has_rel[0], op_rel[0], info.is_pixel, info.major_version, def_mask, s0 );
             emit( &w, "  if (any(lessThan((%s).xyz, vec3(0.0)))) discard;\n", s0 );
+            pos += len;
+            continue;
+        }
+        if (info.is_pixel && info.major_version < 2u && op == D3DSIO_TEX && nops == 1)
+        {
+            unsigned int sidx = reg_num( op_tok[0] ) & 7u;
+            emit( &w, "  t%u = texture(s%u, t%u.xy);\n", sidx, sidx, sidx );
             pos += len;
             continue;
         }
@@ -717,6 +754,10 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
                 emit_assign( &w, dst, mask, sat, expr );
             }
             break;
+        case D3DSIO_TEXCOORD:
+            if (info.is_pixel && info.major_version < 2u && nops >= 2)
+                emit_assign( &w, dst, mask, sat, s0 );
+            break;
         case D3DSIO_TEX:
         case D3DSIO_TEXLDD:
             if (nops >= 3)
@@ -724,6 +765,12 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
                 char samp[64];
                 format_reg_name( op_tok[2], 0, 0, info.is_pixel, info.major_version, 0, def_mask, samp );
                 snprintf( expr, sizeof(expr), "texture(%s, (%s).xy)", samp, s0 );
+                emit_assign( &w, dst, mask, sat, expr );
+            }
+            else if (info.is_pixel && info.major_version < 2u && nops == 2)
+            {
+                unsigned int sidx = reg_num( op_tok[0] ) & 7u;
+                snprintf( expr, sizeof(expr), "texture(s%u, (%s).xy)", sidx, s0 );
                 emit_assign( &w, dst, mask, sat, expr );
             }
             break;
@@ -747,6 +794,8 @@ int deko3d_translate_d3d9_to_glsl( const uint32_t *tokens, size_t word_count,
         emit( &w, "  }\n" );
         brace_depth--;
     }
+    if (info.is_pixel && info.major_version < 2u)
+        emit( &w, "  oC0 = r0;\n" );
     if (!info.is_pixel && pos_out_reg >= 0)
         emit( &w, "  gl_Position = o%d;\n", pos_out_reg );
     emit( &w, "}\n" );
