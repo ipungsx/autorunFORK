@@ -208,22 +208,35 @@ static void test_settings( const char *dir )
             !strcmp( path, "dxvk-gplasync64\\versions\\3.1.1-1" ) );
     assert( !launcher_dxvk_version_directory( 0x8664, DXVK_SOURCE_OFFICIAL, "../bad", path, sizeof(path) ) );
 
-    load_text( &kv, "upscaling=fsr\nupscaling-sharpness=80%\n" );
+    load_text( &kv, "upscaling=fsr\nupscaling-sharpness=80%\nrender-scale=75%\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.upscaling == 1 && settings.upscaling_sharpness == 4 );
+    assert( settings.upscaling == 1 && settings.upscaling_sharpness == 4 && settings.render_scale == 3 );
+    assert( launcher_render_scale_values[settings.render_scale] == 75 );
 
-    load_text( &kv, "upscaling=integer\n" );
+    load_text( &kv, "upscaling=integer\nrender-scale=50\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.upscaling == 2 && settings.upscaling_sharpness == 2 );
+    assert( settings.upscaling == 2 && settings.upscaling_sharpness == 2 && settings.render_scale == 6 );
+    assert( launcher_render_scale_values[settings.render_scale] == 50 );
+
+    load_text( &kv, "render-scale=bad\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.render_scale == 0 );
 
     settings.upscaling = 1;
     settings.upscaling_sharpness = 3;
+    settings.render_scale = 2;
     assert( launcher_settings_write( &kv, &settings ) );
-    assert( strstr( kv.text, "upscaling=fsr" ) && strstr( kv.text, "upscaling-sharpness=60%" ) );
+    assert( strstr( kv.text, "upscaling=fsr" ) && strstr( kv.text, "upscaling-sharpness=60%" ) &&
+            strstr( kv.text, "render-scale=85%" ) );
+
+    settings.render_scale = LAUNCHER_RENDER_SCALE_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
 
     settings.upscaling = 0;
+    settings.render_scale = 0;
     assert( launcher_settings_write( &kv, &settings ) );
-    assert( !strstr( kv.text, "upscaling=" ) && !strstr( kv.text, "upscaling-sharpness=" ) );
+    assert( !strstr( kv.text, "upscaling=" ) && !strstr( kv.text, "upscaling-sharpness=" ) &&
+            !strstr( kv.text, "render-scale=" ) );
 
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );

@@ -1759,7 +1759,7 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
-    ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
+    ROW_UPSCALING, ROW_RENDER_SCALE, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES, ROW_LAZY_FILE_VIEWS,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, PROGRAM_ROWS
 };
@@ -2584,6 +2584,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_upscaling_labels[p->settings.upscaling] );
             row->choices = LAUNCHER_UPSCALING_COUNT;
 
+            ADD_ROW( ROW_RENDER_SCALE, SECTION_GRAPHICS, "Render scale",
+                     "Scales the game's internal resolution below 1280x720 to reduce GPU load. "
+                     "Pair with FSR 1.0 to upscale back to 1280x720 cleanly." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_render_scale_labels[p->settings.render_scale] );
+            row->choices = LAUNCHER_RENDER_SCALE_COUNT;
+
             if (p->settings.upscaling == 1)
             {
                 ADD_ROW( ROW_UPSCALING_SHARPNESS, SECTION_GRAPHICS, "FSR Sharpness",
@@ -2968,6 +2975,23 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_UPSCALING_COUNT, p->settings.upscaling );
                 if (selected < 0) break;
                 p->settings.upscaling = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_RENDER_SCALE:
+            if (action == UI_ACTION_RESET) p->settings.render_scale = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_RENDER_SCALE_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_RENDER_SCALE_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_render_scale_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_RENDER_SCALE_COUNT, p->settings.render_scale );
+                if (selected < 0) break;
+                p->settings.render_scale = selected;
             }
             else break;
             save_program_settings( l, p );

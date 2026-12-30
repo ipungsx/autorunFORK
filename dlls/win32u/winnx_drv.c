@@ -545,11 +545,31 @@ static const struct window_surface_funcs wine_nx_surface_funcs =
 #define WINE_NX_SCREEN_W 1280
 #define WINE_NX_SCREEN_H 720
 
+static int nx_render_scale_percent = 100;
+
+void wine_nx_render_scale_configure( int percent )
+{
+    if (percent < 50 || percent > 100) percent = 100;
+    nx_render_scale_percent = percent;
+}
+
+int wine_nx_screen_width( void )
+{
+    return (WINE_NX_SCREEN_W * nx_render_scale_percent / 100) & ~1;
+}
+
+int wine_nx_screen_height( void )
+{
+    return (WINE_NX_SCREEN_H * nx_render_scale_percent / 100) & ~1;
+}
+
 UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *dm, void *param )
 {
     static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP |
                                       DISPLAY_DEVICE_PRIMARY_DEVICE | DISPLAY_DEVICE_VGA_COMPATIBLE;
-    RECT rc = { 0, 0, WINE_NX_SCREEN_W, WINE_NX_SCREEN_H };
+    int screen_w = wine_nx_screen_width();
+    int screen_h = wine_nx_screen_height();
+    RECT rc = { 0, 0, screen_w, screen_h };
     struct pci_id pci_id = { 0 };
     struct gdi_monitor monitor = { .rc_monitor = rc, .rc_work = rc };
     DEVMODEW mode =
@@ -557,7 +577,7 @@ UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *dm, void
         .dmSize   = sizeof(mode),
         .dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
                     DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY,
-        .dmBitsPerPel = 32, .dmPelsWidth = WINE_NX_SCREEN_W, .dmPelsHeight = WINE_NX_SCREEN_H,
+        .dmBitsPerPel = 32, .dmPelsWidth = screen_w, .dmPelsHeight = screen_h,
         .dmDisplayFrequency = 60,
     };
     UINT dpi = NtUserGetSystemDpiForProcess( NULL );
@@ -568,7 +588,7 @@ UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *dm, void
     dm->add_monitor( &monitor, param );
     current.dmFields |= DM_POSITION;
     dm->add_modes( &current, 1, &mode, param );
-    nxdrv_trace( "[NXDRV] UpdateDisplayDevices -> %dx%d", WINE_NX_SCREEN_W, WINE_NX_SCREEN_H, 0, 0 );
+    nxdrv_trace( "[NXDRV] UpdateDisplayDevices -> %dx%d", screen_w, screen_h, 0, 0 );
     return STATUS_SUCCESS;
 }
 

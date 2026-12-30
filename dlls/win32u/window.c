@@ -5101,7 +5101,10 @@ static BOOL show_window( HWND hwnd, INT cmd )
 #ifdef __SWITCH__
     if (nx_fullscreen && show_flag)
     {
-        SetRect( &newPos, 0, 0, 1280, 720 );
+        extern int wine_nx_screen_width( void );
+        extern int wine_nx_screen_height( void );
+
+        SetRect( &newPos, 0, 0, wine_nx_screen_width(), wine_nx_screen_height() );
         swp &= ~(SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE);
         swp |= SWP_FRAMECHANGED;
         if (!was_visible) swp |= SWP_SHOWWINDOW;

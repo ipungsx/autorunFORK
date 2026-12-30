@@ -2108,7 +2108,16 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
         {1280,  960},
         {1600, 1200},
         /* 16:9 */
+#ifdef __SWITCH__
+        { 640,  360},
+        { 768,  432},
+        { 896,  504},
+#endif
         { 960,  540},
+#ifdef __SWITCH__
+        {1088,  612},
+        {1152,  648},
+#endif
         {1280,  720},
         {1600,  900},
         {1920, 1080},
@@ -2171,9 +2180,13 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
 #ifdef __SWITCH__
     DEVMODEW scaled_maximum = *maximum;
 
-    /* Presentation scales virtual modes to the unchanged physical output. */
-    scaled_maximum.dmPelsWidth = max( scaled_maximum.dmPelsWidth, 1920 );
-    scaled_maximum.dmPelsHeight = max( scaled_maximum.dmPelsHeight, 1080 );
+    /* Presentation scales virtual modes to the unchanged physical output.
+     * Keep the cap at the render-scaled size when render scale is below 100%. */
+    if (initial->dmPelsWidth >= 1280 && initial->dmPelsHeight >= 720)
+    {
+        scaled_maximum.dmPelsWidth = max( scaled_maximum.dmPelsWidth, 1920 );
+        scaled_maximum.dmPelsHeight = max( scaled_maximum.dmPelsHeight, 1080 );
+    }
     maximum = &scaled_maximum;
 #endif
 
@@ -2451,7 +2464,9 @@ static RECT monitor_get_rect( struct monitor *monitor, struct ratio dpi, MONITOR
 {
     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
 #ifdef __SWITCH__
-    RECT rect = {0, 0, 1280, 720}; /* source-less virtual monitor == the framebuffer */
+    extern int wine_nx_screen_width( void );
+    extern int wine_nx_screen_height( void );
+    RECT rect = {0, 0, wine_nx_screen_width(), wine_nx_screen_height()}; /* source-less virtual monitor */
 #else
     RECT rect = {0, 0, 1024, 768};
 #endif

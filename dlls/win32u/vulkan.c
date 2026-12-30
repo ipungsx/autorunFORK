@@ -2137,10 +2137,35 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     free( surface );
 }
 
+#ifdef __SWITCH__
+static void nx_apply_render_scale_rect( RECT *rect )
+{
+    extern int wine_nx_screen_width( void );
+    extern int wine_nx_screen_height( void );
+    int max_w = wine_nx_screen_width(), max_h = wine_nx_screen_height();
+    int w = rect->right - rect->left, h = rect->bottom - rect->top;
+
+    if ((max_w < 1280 || max_h < 720) && (w > max_w || h > max_h) && w > 0 && h > 0)
+    {
+        double scale = min( (double)max_w / w, (double)max_h / h );
+        int sw = ((int)(w * scale + 0.5)) & ~1;
+        int sh = ((int)(h * scale + 0.5)) & ~1;
+
+        if (sw < 2) sw = 2;
+        if (sh < 2) sh = 2;
+        rect->right = rect->left + sw;
+        rect->bottom = rect->top + sh;
+    }
+}
+#endif
+
 static BOOL get_surface_rect( HWND hwnd, RECT *rect, UINT dpi )
 {
     if (!NtUserGetPresentRect( hwnd, rect, dpi ) && !NtUserGetClientRect( hwnd, rect, dpi )) return FALSE;
     OffsetRect( rect, -rect->left, -rect->top );
+#ifdef __SWITCH__
+    nx_apply_render_scale_rect( rect );
+#endif
     return TRUE;
 }
 

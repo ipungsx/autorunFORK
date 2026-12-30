@@ -201,6 +201,7 @@ struct launcher_settings
     int lsfg_flow;
     int upscaling;
     int upscaling_sharpness;
+    int render_scale;
     /* Whether the program's own keys apply over the shared ones: -1 they do
      * when it has a file of them, which is what a card written before this
      * setting existed means; 0 Autorun's keys alone, the file kept for when it
@@ -211,7 +212,8 @@ enum {
     LAUNCHER_FRAME_LIMIT_COUNT = 8,
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
-    LAUNCHER_SHARPNESS_COUNT = 6
+    LAUNCHER_SHARPNESS_COUNT = 6,
+    LAUNCHER_RENDER_SCALE_COUNT = 7
 };
 static const int launcher_frame_limits[] = { 0, 30, 40, 45, 60, 75, 90, 120 };
 static const char *const launcher_frame_limit_labels[] =
@@ -225,6 +227,12 @@ static const char *const launcher_upscaling_labels[] = { "Off (Bilinear)", "FSR 
 static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer" };
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const float launcher_sharpness_values[] = { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f };
+static const char *const launcher_render_scale_labels[] =
+    { "100% (Native)", "90% (1152x648)", "85% (1088x612)", "75% (960x540)",
+      "70% (896x504)", "60% (768x432)", "50% (640x360)" };
+static const char *const launcher_render_scale_keys[] =
+    { "100%", "90%", "85%", "75%", "70%", "60%", "50%" };
+static const int launcher_render_scale_values[] = { 100, 90, 85, 75, 70, 60, 50 };
 
 static inline int launcher_dxvk_config( const struct launcher_settings *settings, char *out, size_t size )
 {
@@ -469,6 +477,22 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         for (int i = 0; i < LAUNCHER_SHARPNESS_COUNT; i++)
             if (!strcasecmp( value, launcher_sharpness_labels[i] )) settings->upscaling_sharpness = i;
     }
+    settings->render_scale = 0;
+    if (launcher_kv_get( kv, "render-scale", value, sizeof(value) ))
+    {
+        char *end;
+        long percent = strtol( value, &end, 10 );
+
+        for (int i = 0; i < LAUNCHER_RENDER_SCALE_COUNT; i++)
+        {
+            if (!strcasecmp( value, launcher_render_scale_keys[i] ) ||
+                (end != value && (!*end || !strcmp( end, "%" )) && percent == launcher_render_scale_values[i]))
+            {
+                settings->render_scale = i;
+                break;
+            }
+        }
+    }
 }
 
 /* Store settings, leaving out what matches the global settings. */
@@ -482,7 +506,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->frame_limit < 0 || settings->frame_limit >= LAUNCHER_FRAME_LIMIT_COUNT ||
         settings->lsfg_flow < 0 || settings->lsfg_flow >= 3 ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
-        settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT) return 0;
+        settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
+        settings->render_scale < 0 || settings->render_scale >= LAUNCHER_RENDER_SCALE_COUNT) return 0;
     return launcher_kv_set( kv, "title", settings->title[0] ? settings->title : NULL ) &&
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
@@ -512,7 +537,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?
-                            launcher_sharpness_labels[settings->upscaling_sharpness] : NULL );
+                            launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
+           launcher_kv_set( kv, "render-scale", settings->render_scale ?
+                            launcher_render_scale_keys[settings->render_scale] : NULL );
 }
 
 #endif

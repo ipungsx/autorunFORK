@@ -39,6 +39,7 @@ static struct
     pthread_cond_t idle;        /* for callers: the presenter started, or gave the screen up */
     const struct compositor_backend *backend;
     int width, height;
+    int logical_width, logical_height;
     enum compositor_state state;
     int frame;                  /* the screen needs drawing */
     int quit;                   /* the presenter must end: the program is closing */
@@ -222,6 +223,18 @@ void wine_nx_compositor_cursor( int x, int y, int visible )
         comp.cursor_x = x;
         comp.cursor_y = y;
         comp.cursor_visible = visible;
+        request_frame();
+    }
+    pthread_mutex_unlock( &comp.lock );
+}
+
+void wine_nx_compositor_set_logical_size( int width, int height )
+{
+    pthread_mutex_lock( &comp.lock );
+    if (comp.logical_width != width || comp.logical_height != height)
+    {
+        comp.logical_width = width;
+        comp.logical_height = height;
         request_frame();
     }
     pthread_mutex_unlock( &comp.lock );
@@ -429,15 +442,36 @@ static void *presenter_thread( void *arg )
             drawn[i] = layer;
             count++;
         }
-        for (i = 0; i < count; i++)
         {
-            layer = drawn[i];
-            quads[i].texture = &layer->texture;
-            quads[i].x = layer->x;
-            quads[i].y = layer->y;
-            quads[i].width = layer->visible_width < layer->width ? layer->visible_width : layer->width;
-            quads[i].height = layer->visible_height < layer->height ? layer->visible_height : layer->height;
-            quads[i].src_x = quads[i].src_y = 0;
+            int lw = comp.logical_width > 0 ? comp.logical_width : comp.width;
+            int lh = comp.logical_height > 0 ? comp.logical_height : comp.height;
+
+            for (i = 0; i < count; i++)
+            {
+                int vis_w, vis_h;
+
+                layer = drawn[i];
+                vis_w = layer->visible_width < layer->width ? layer->visible_width : layer->width;
+                vis_h = layer->visible_height < layer->height ? layer->visible_height : layer->height;
+                quads[i].texture = &layer->texture;
+                if (lw != comp.width || lh != comp.height)
+                {
+                    quads[i].x = layer->x * comp.width / lw;
+                    quads[i].y = layer->y * comp.height / lh;
+                    quads[i].width = (layer->x + vis_w) * comp.width / lw - quads[i].x;
+                    quads[i].height = (layer->y + vis_h) * comp.height / lh - quads[i].y;
+                }
+                else
+                {
+                    quads[i].x = layer->x;
+                    quads[i].y = layer->y;
+                    quads[i].width = vis_w;
+                    quads[i].height = vis_h;
+                }
+                quads[i].src_x = quads[i].src_y = 0;
+                quads[i].src_width = vis_w;
+                quads[i].src_height = vis_h;
+            }
         }
         if (count < capacity && wine_nx_osk_frame( comp.width, comp.height, &osk ))
         {
@@ -478,6 +512,7 @@ static void *presenter_thread( void *arg )
                 quads[count].width = keyboard->width;
                 quads[count].height = keyboard->height;
                 quads[count].src_x = quads[count].src_y = 0;
+                quads[count].src_width = quads[count].src_height = 0;
                 drawn[count++] = keyboard;
             }
         }

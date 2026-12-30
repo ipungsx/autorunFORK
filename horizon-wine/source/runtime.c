@@ -63,9 +63,7 @@ int wine_nx_fex_active;
 extern int wine_nx_fex_exception_attach(void);
 extern void wine_nx_fex_exception_detach(void);
 #endif
-#ifdef WINE_NX_MESA_SWITCH
 #include "graphics_config.h"
-#endif
 #ifdef WINE_NX_LSFG
 #include "lsfg_config.h"
 #endif
@@ -771,6 +769,32 @@ static void wine_nx_cursor_move( int x, int y )
     wine_nx_compositor_cursor( x, y, visible );
 }
 
+static void wine_nx_cursor_move_logical( int x, int y, int logical_w, int logical_h )
+{
+    if (logical_w <= 0) logical_w = WINE_NX_FB_W;
+    if (logical_h <= 0) logical_h = WINE_NX_FB_H;
+    wine_nx_cursor_move( x * WINE_NX_FB_W / logical_w, y * WINE_NX_FB_H / logical_h );
+}
+
+static void runtime_apply_render_scale( int percent )
+{
+    int screen_w, screen_h;
+
+    wine_nx_render_scale_configure( percent );
+    screen_w = wine_nx_screen_width();
+    screen_h = wine_nx_screen_height();
+    pthread_mutex_lock( &wine_nx_pointer_mutex );
+    wine_nx_pointer.width = screen_w;
+    wine_nx_pointer.height = screen_h;
+    wine_nx_pointer.x = screen_w / 2;
+    wine_nx_pointer.y = screen_h / 2;
+    wine_nx_pointer_sent_x = screen_w / 2;
+    wine_nx_pointer_sent_y = screen_h / 2;
+    pthread_mutex_unlock( &wine_nx_pointer_mutex );
+    wine_nx_compositor_set_logical_size( screen_w, screen_h );
+    wine_nx_cursor_move( WINE_NX_FB_W / 2, WINE_NX_FB_H / 2 );
+}
+
 /* The program showed or hid the mouse cursor. Programs that draw their own,
  * like OpenTTD, hide it; the arrow must not be drawn over theirs. */
 void wine_nx_cursor_show( int visible )
@@ -911,7 +935,9 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     if (!on_keyboard && hidGetTouchScreenStates( &touch, 1 ) && touch.count > 0)
     {
         int old_x = wine_nx_pointer.x, old_y = wine_nx_pointer.y;
-        pointer_cursor_place( &wine_nx_pointer, touch.touches[0].x, touch.touches[0].y );
+        int tx = (int)touch.touches[0].x * wine_nx_pointer.width / WINE_NX_FB_W;
+        int ty = (int)touch.touches[0].y * wine_nx_pointer.height / WINE_NX_FB_H;
+        pointer_cursor_place( &wine_nx_pointer, tx, ty );
         moved = (int)wine_nx_pointer.x != old_x || (int)wine_nx_pointer.y != old_y;
         wine_nx_pointer_placed |= moved;
         output.buttons |= WINE_NX_POINTER_LEFT;
@@ -926,7 +952,8 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         output.mouse_x = mapped.mouse_x;
         output.mouse_y = mapped.mouse_y;
         /* The profile's mouse-speed scales the built-in cursor speed. */
-        wine_nx_pointer.speed = POINTER_CURSOR_SPEED * profile->mouse_speed / 100.0;
+        wine_nx_pointer.speed = POINTER_CURSOR_SPEED * ((double)wine_nx_pointer.width / WINE_NX_FB_W) *
+                                profile->mouse_speed / 100.0;
         moved |= pointer_cursor_step( &wine_nx_pointer, output.mouse_x, output.mouse_y, elapsed );
     }
     input_key_edges_update( &runtime_key_edges, output.keys );
@@ -941,6 +968,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     last_wheels = output.wheels;
     *x = wine_nx_pointer.x;
     *y = wine_nx_pointer.y;
+    int logical_w = wine_nx_pointer.width, logical_h = wine_nx_pointer.height;
     *buttons = output.buttons;
     pointer_buttons_update( &wine_nx_pointer_buttons, output.buttons );
     wine_nx_pointer_moved |= moved;
@@ -952,7 +980,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     }
     pthread_mutex_unlock( &wine_nx_pointer_mutex );
     if (leave) wine_nx_request_quit( "+ and - held" );
-    wine_nx_cursor_move( *x, *y );
+    wine_nx_cursor_move_logical( *x, *y, logical_w, logical_h );
     return moved;
 }
 
@@ -984,6 +1012,8 @@ void wine_nx_input_take( struct input_snapshot *out )
  * motion Wine has not been handed yet (pointer_cursor_warp). */
 void wine_nx_pointer_set_pos( int x, int y )
 {
+    int logical_w, logical_h;
+
     pthread_mutex_lock( &wine_nx_pointer_mutex );
     wine_nx_pointer_moved = pointer_cursor_warp( &wine_nx_pointer, wine_nx_pointer_sent_x,
                                                  wine_nx_pointer_sent_y, x, y );
@@ -991,8 +1021,10 @@ void wine_nx_pointer_set_pos( int x, int y )
     wine_nx_pointer_sent_y = y;
     x = (int)wine_nx_pointer.x;
     y = (int)wine_nx_pointer.y;
+    logical_w = wine_nx_pointer.width;
+    logical_h = wine_nx_pointer.height;
     pthread_mutex_unlock( &wine_nx_pointer_mutex );
-    wine_nx_cursor_move( x, y );
+    wine_nx_cursor_move_logical( x, y, logical_w, logical_h );
 }
 
 /* The cursor is where the server put it rather than where the stick pushed:
@@ -1002,14 +1034,18 @@ void wine_nx_pointer_set_pos( int x, int y )
  * not in where the arrow happens to be. */
 void wine_nx_pointer_follow( int x, int y )
 {
+    int logical_w, logical_h;
+
     pthread_mutex_lock( &wine_nx_pointer_mutex );
     pointer_cursor_place( &wine_nx_pointer, x, y );
     wine_nx_pointer_sent_x = x;
     wine_nx_pointer_sent_y = y;
     x = (int)wine_nx_pointer.x;
     y = (int)wine_nx_pointer.y;
+    logical_w = wine_nx_pointer.width;
+    logical_h = wine_nx_pointer.height;
     pthread_mutex_unlock( &wine_nx_pointer_mutex );
-    wine_nx_cursor_move( x, y );
+    wine_nx_cursor_move_logical( x, y, logical_w, logical_h );
 }
 
 static int call_pe_entry_point( void *entry )
@@ -2662,9 +2698,9 @@ static NTSTATUS runtime_prepare_left4dead( const char *target, const char *dos_p
 
 static NTSTATUS runtime_prepare_prince_of_persia( const char *target )
 {
-    static const struct { const char *name; ULONG value; } settings[] = {
-        { "ScreenResolutionWidth", WINE_NX_FB_W },
-        { "ScreenResolutionHeight", WINE_NX_FB_H }
+    const struct { const char *name; ULONG value; } settings[] = {
+        { "ScreenResolutionWidth", (ULONG)wine_nx_screen_width() },
+        { "ScreenResolutionHeight", (ULONG)wine_nx_screen_height() }
     };
     const char *name = path_basename( target );
     WCHAR buffer[32];
@@ -4155,6 +4191,7 @@ int main( int argc, char **argv )
 #endif
         runtime_four_cores = 1;
         horizon_fast_sync_enabled = 0;
+        runtime_apply_render_scale( 100 );
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -4185,6 +4222,7 @@ int main( int argc, char **argv )
             runtime_dxvk_hud = settings.dxvk_hud;
             wine_nx_graphics_configure( launcher_frame_limits[settings.frame_limit], settings.vsync );
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
+            runtime_apply_render_scale( launcher_render_scale_values[settings.render_scale] );
 #ifdef WINE_NX_LSFG
             wine_nx_lsfg_configure( settings.lsfg_enabled, settings.lsfg_performance, settings.lsfg_flow );
 #endif
@@ -4230,9 +4268,11 @@ int main( int argc, char **argv )
                     log_line( "[DXVK] could not write graphics settings" );
                     return return_to_launcher();
                 }
-                log_line( "[DXVK] HUD %s, frame limit %s, VSync %s",
+                log_line( "[DXVK] HUD %s, frame limit %s, VSync %s, upscaling %s, render scale %s",
                           launcher_hud_labels[settings.dxvk_hud], launcher_frame_limit_labels[settings.frame_limit],
-                          settings.vsync ? "on" : "off" );
+                          settings.vsync ? "on" : "off",
+                          launcher_upscaling_labels[settings.upscaling],
+                          launcher_render_scale_labels[settings.render_scale] );
             }
 #endif
             log_line( "[SETTINGS] %s: verbose %s, profiler %s, windows %s, Direct3D %s", settings_path,
